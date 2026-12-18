@@ -142,7 +142,7 @@ class CatRtcEngineImpl(
             if (consecutiveFailures >= 2 && gatewayClient != null) {
                 Thread {
                     runCatching {
-                        gatewayClient.reportFallback(config.uid, config.roomId, CatErrorCode.WS_SIGNAL_TIMEOUT, "ws_connect_failed_twice")
+                        gatewayClient?.reportFallback(config.uid, config.roomId, CatErrorCode.WS_SIGNAL_TIMEOUT, "ws_connect_failed_twice")
                     }.getOrNull()?.let { fb ->
                         if (fb.triggered && fb.newSession != null) {
                             onServerTriggeredAgoraFallback?.invoke(fb.newSession)

@@ -207,7 +207,7 @@ public:
             ->setInputPreset(profileCode == 2 ? oboe::InputPreset::Unprocessed : oboe::InputPreset::VoiceCommunication);
 
         if (capBuilder.openStream(capture_stream_) == oboe::Result::OK && capture_stream_) {
-            capture_session_id_.store(capture_stream_->getSessionId(), std::memory_order_relaxed);
+            capture_session_id_.store(static_cast<int>(capture_stream_->getSessionId()), std::memory_order_relaxed);
             capture_stream_->requestStart();
         }
         playout_stream_->requestStart();
