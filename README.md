@@ -15,9 +15,17 @@ maven {
 }
 ~~~
 
-在应用模块的 build.gradle.kts 中添加依赖。Maven 方式会同时解析 Oboe、OkHttp 和协程，单独复制 AAR 时需自行补齐。
+在应用模块的 build.gradle.kts 中合并以下配置。示例使用 AGP 8.5.2、Kotlin 1.9.24 和 JDK 17。Maven 方式会同时解析 Oboe、OkHttp 和协程，单独复制 AAR 时需自行补齐。
 
 ~~~kotlin
+android {
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = "17" }
+}
+
 dependencies {
     implementation("com.keke.catrtc:catrtc-android-sdk:1.0.0-alpha.1")
 }
