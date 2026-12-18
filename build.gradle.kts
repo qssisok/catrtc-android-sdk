@@ -5,7 +5,7 @@ plugins {
 }
 
 group = "com.keke.catrtc"
-version = "1.0.0-alpha.1"
+version = "1.0.0"
 
 android {
     namespace = "com.keke.catrtc"
@@ -54,6 +54,7 @@ android {
 }
 
 dependencies {
+    implementation("io.livekit:livekit-android:2.32.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.google.oboe:oboe:1.9.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
@@ -68,11 +69,11 @@ afterEvaluate {
                 from(components["release"])
                 groupId = "com.keke.catrtc"
                 artifactId = "catrtc-android-sdk"
-                version = "1.0.0-alpha.1"
+                version = "1.0.0"
 
                 pom {
                     name.set("CatRTC Android SDK")
-                    description.set("Android Oboe, mixing and session preview. Remote media is not available in this preview.")
+                    description.set("Android voice rooms with LiveKit, media audio and real RTP telemetry.")
                     url.set("https://github.com/qssisok/catrtc-android-sdk")
                     licenses {
                         license {

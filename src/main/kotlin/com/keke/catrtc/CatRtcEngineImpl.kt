@@ -21,6 +21,7 @@ import java.util.concurrent.TimeUnit
 
 object CatErrorCode {
     const val OK = 0
+    const val UNSUPPORTED = -4
     const val ENGINE_UNINITIALIZED = -1
     const val PUBLISH_UNAUTHORIZED = -5
     const val MIC_PERMISSION_DENIED = 1001
@@ -48,12 +49,19 @@ class DefaultAndroidLoopbackTransport : CatAndroidSignalTransport {
 
 class CatRtcEngineImpl(
     context: Context? = null,
-    private val transport: CatAndroidSignalTransport = DefaultAndroidLoopbackTransport(),
+    transport: CatAndroidSignalTransport? = null,
     private val gatewayClient: CatGatewayClient? = null
 ) : ICatRtcEngine {
 
-    private val oboeBridge = CatNativeOboeBridge()
-    private val bgmPlayer = CatBgmMediaCodecPlayer(oboeBridge)
+    /** Optional per-second real media snapshot, delivered on the main thread. */
+    @Volatile var onMediaSample: ((CatMediaSample) -> Unit)? = null
+    private val online = if (transport == null) com.keke.catrtc.network.CatRoomTransport(
+        requireNotNull(context) { "Android context required for RTC" }.applicationContext,
+        gatewayClient, { listener }, { onMediaSample?.invoke(it) }
+    ) else null
+    private val transport by lazy { requireNotNull(transport) }
+    private val oboeBridge by lazy { CatNativeOboeBridge() }
+    private val bgmPlayer by lazy { CatBgmMediaCodecPlayer(oboeBridge) }
     private val hwController = CatAndroidAudioHardwareController(context) { usbAutoProfile ->
         setAudioProfile(usbAutoProfile)
     }
@@ -90,6 +98,7 @@ class CatRtcEngineImpl(
     }
 
     private fun joinInternal(config: CatRtcSessionConfig, is1v1: Boolean, callback: (Int) -> Unit) {
+        online?.let { it.join(config, !is1v1, callback); return }
         if (config.roomId.isBlank() || config.token.isBlank()) {
             callback(CatErrorCode.TOKEN_EXPIRED)
             return
@@ -166,12 +175,14 @@ class CatRtcEngineImpl(
     }
 
     override fun refreshAuthInfo(token: String) {
+        online?.let { it.updateToken(token); return }
         sessionConfig = sessionConfig?.copy(token = token)
         transport.updateToken(token)
         scheduleTokenReminder(token)
     }
 
     override fun leaveChannel(callback: (() -> Unit)?) {
+        online?.let { it.leave(callback); return }
         isJoined = false
         currentRole = CatRole.AUDIENCE
         isMicMuted = true
@@ -187,6 +198,7 @@ class CatRtcEngineImpl(
     }
 
     override fun setRoleType(role: CatRole, callback: (Boolean) -> Unit) {
+        online?.let { it.role(role, callback); return }
         if (!isJoined) {
             callback(false)
             return
@@ -204,6 +216,7 @@ class CatRtcEngineImpl(
     }
 
     override fun setAudioProfile(profile: CatAudioProfile): Boolean {
+        if (online != null) return false // negotiated with the room session
         currentProfile = profile
         oboeBridge.setProfile(profile)
         val policy = sessionConfig?.device3APolicy ?: CatDevice3APolicy()
@@ -213,6 +226,7 @@ class CatRtcEngineImpl(
     }
 
     override fun setMuteLocalAudioStream(mute: Boolean) {
+        online?.let { it.mute(mute); return }
         isMicMuted = mute || currentRole != CatRole.BROADCASTER
         oboeBridge.setMicMuted(isMicMuted)
         transport.setMicPublishEnabled(!isMicMuted)
@@ -220,6 +234,7 @@ class CatRtcEngineImpl(
     }
 
     override fun setMuteLocalMicIgnoreMusic(mute: Boolean): Int {
+        online?.let { it.mute(mute); return CatErrorCode.OK }
         if (!isJoined) return CatErrorCode.ENGINE_UNINITIALIZED
         isMicMuted = mute
         oboeBridge.setMicMuted(mute)
@@ -228,10 +243,12 @@ class CatRtcEngineImpl(
     }
 
     override fun setMuteAllRemoteAudioStreams(mute: Boolean) {
+        online?.let { it.muteRemote(mute); return }
         oboeBridge.setRemoteMuted(mute)
     }
 
     override fun changeSpeaker(isSpeaker: Boolean) {
+        if (online != null) return // system media routing
         hwController.setSpeakerphoneEnabled(isSpeaker)
     }
 
@@ -248,6 +265,7 @@ class CatRtcEngineImpl(
     }
 
     override fun playBackgroundMusic(urlOrPath: String, loopCount: Int, callback: ((Int) -> Unit)?) {
+        if (online != null) { callback?.invoke(CatErrorCode.UNSUPPORTED); return }
         if (!isJoined) {
             callback?.invoke(CatErrorCode.ENGINE_UNINITIALIZED)
             return
@@ -269,20 +287,23 @@ class CatRtcEngineImpl(
     }
 
     override fun stopAudioMixing() {
+        if (online != null) return
         bgmPlayer.stop()
     }
 
     override fun adjustAudioMixingPlayoutVolume(volume: Int) {
+        if (online != null) return
         bgmPlayoutVol = volume.coerceIn(0, 100)
         oboeBridge.setBgmVolumes(bgmPlayoutVol, bgmPublishVol)
     }
 
     override fun adjustAudioMixingPublishVolume(volume: Int) {
+        if (online != null) return
         bgmPublishVol = volume.coerceIn(0, 100)
         oboeBridge.setBgmVolumes(bgmPlayoutVol, bgmPublishVol)
     }
 
-    override fun getAudioMixingCurrentPositionMs(): Int = bgmPlayer.getPositionMs()
+    override fun getAudioMixingCurrentPositionMs(): Int = if (online == null) bgmPlayer.getPositionMs() else 0
 
     override fun setAudioMixingPositionMs(positionMs: Int) {
         if (isJoined) bgmPlayer.seekToMs(positionMs)

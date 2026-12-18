@@ -27,10 +27,12 @@ class CatGatewayClient(private val baseUrl: String) {
         uid: String,
         roomId: String,
         scene: String = "party_voice",
-        deviceModel: String = "Android",
-        osVersion: String = "14",
+        deviceModel: String = android.os.Build.MODEL,
+        osVersion: String = android.os.Build.VERSION.RELEASE,
         preferSoundCard: Boolean = false,
-        isHost: Boolean = false
+        isHost: Boolean = false,
+        // Honored only by an isolated development gateway. Production seats are server-side.
+        developmentSeat: Boolean? = null
     ): CatRtcSessionConfig {
         val body = JSONObject().apply {
             put("room_id", roomId)
@@ -44,10 +46,13 @@ class CatGatewayClient(private val baseUrl: String) {
         val headers = mutableMapOf("X-Keke-UID" to uid)
         if (isHost) headers["X-Keke-Is-Host"] = "true"
 
+        developmentSeat?.let { headers["X-Keke-On-Mic"] = it.toString() }
         val respJson = postJson("${baseUrl.trimEnd('/')}/v2/rtc/token", body.toString(), headers)
         val root = JSONObject(respJson)
         check(root.optInt("code", -1) == 0) { "fetchTokenSession failed: ${root.optString("message")}" }
-        return parseSessionData(root.getJSONObject("data"))
+        return parseSessionData(root.getJSONObject("data")).also {
+            check(it.uid == uid && it.roomId == roomId && it.token.isNotBlank()) { "Mismatched session" }
+        }
     }
 
     fun reportFallback(
@@ -79,52 +84,15 @@ class CatGatewayClient(private val baseUrl: String) {
         )
     }
 
-    fun reportTelemetry(
-        uid: String,
-        roomId: String,
-        event: String = "stats",
-        role: String = "audience",
-        muted: Boolean = true,
-        audioLevel: Int = 0,
-        bgmPlaying: Boolean = false,
-        rttMs: Int = 20,
-        jitterMs: Int = 2,
-        txLossPct: Double = 0.0,
-        rxLossPct: Double = 0.0,
-        txBitrateKbps: Double = 0.0,
-        rxBitrateKbps: Double = 128.0,
-        audioRoute: String = "speaker",
-        aecEnabled: Boolean = true,
-        audioProfile: String = "music_stereo",
-        deviceModel: String = "Android",
-        osVersion: String = "14",
-        networkType: String = "wifi"
-    ) {
-        val body = JSONObject().apply {
-            put("room_id", roomId)
-            put("uid", uid)
-            put("event", event)
-            put("role", role)
-            put("muted", muted)
-            put("audio_level", audioLevel)
-            put("bgm_playing", bgmPlaying)
-            put("rtt_ms", rttMs)
-            put("jitter_ms", jitterMs)
-            put("tx_loss_pct", txLossPct)
-            put("rx_loss_pct", rxLossPct)
-            put("tx_bitrate_kbps", txBitrateKbps)
-            put("rx_bitrate_kbps", rxBitrateKbps)
-            put("audio_route", audioRoute)
-            put("aec_enabled", aecEnabled)
-            put("audio_profile", audioProfile)
-            put("platform", "android")
-            put("device_model", deviceModel)
-            put("os_version", osVersion)
-            put("network_type", networkType)
-        }
-        runCatching {
-            postJson("${baseUrl.trimEnd('/')}/v2/rtc/telemetry", body.toString(), mapOf("X-Keke-UID" to uid))
-        }
+    internal fun reportTelemetry(session: CatRtcSessionConfig, event: String, sample: com.keke.catrtc.CatMediaSample?) {
+        val body = sample?.toJson() ?: JSONObject()
+        body.put("room_id", session.roomId).put("uid", session.uid).put("event", event)
+            .put("platform", "android").put("device_model", android.os.Build.MODEL)
+            .put("os_version", android.os.Build.VERSION.RELEASE)
+            .put("audio_profile", session.audioProfile.wireValue)
+        val headers = mapOf("X-Keke-UID" to session.uid, "Authorization" to "Bearer " + session.token)
+        val response = postJson(baseUrl.trimEnd('/') + "/v2/rtc/telemetry", body.toString(), headers)
+        check(JSONObject(response).optInt("code", -1) == 0) { "Telemetry rejected" }
     }
 
     private fun parseSessionData(d: JSONObject): CatRtcSessionConfig {
@@ -146,8 +114,8 @@ class CatGatewayClient(private val baseUrl: String) {
             backupWsUrl = catCfg?.optString("backup_ws_url")?.takeIf { it.isNotEmpty() },
             agoraAppId = agoraCfg?.optString("app_id")?.takeIf { it.isNotEmpty() },
             audioProfile = profile,
-            encryptionKey = if (encEnabled) enc?.optString("key") else null,
-            encryptionSalt = if (encEnabled) enc?.optString("salt", "keke_rtc_salt_v1") else null,
+            encryptionKey = if (encEnabled) enc!!.getString("key").also { require(it.isNotBlank()) } else null,
+            encryptionSalt = if (encEnabled) enc!!.getString("salt").also { require(it.isNotBlank()) } else null,
             device3APolicy = CatDevice3APolicy(
                 aecMode = policy?.optString("aec_mode", "auto") ?: "auto",
                 aiNsLevel = policy?.optInt("ai_ns_level", 1) ?: 1,
@@ -158,6 +126,7 @@ class CatGatewayClient(private val baseUrl: String) {
 
     private fun postJson(endpoint: String, jsonBody: String, headers: Map<String, String>): String {
         val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+            instanceFollowRedirects = false
             requestMethod = "POST"
             connectTimeout = 4_000
             readTimeout = 4_000
@@ -167,7 +136,8 @@ class CatGatewayClient(private val baseUrl: String) {
         }
         return try {
             conn.outputStream.use { it.write(jsonBody.toByteArray(Charsets.UTF_8)) }
-            val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
+            check(conn.responseCode in 200..299) { "Gateway HTTP ${conn.responseCode}" }
+            val stream = conn.inputStream
             stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
         } finally {
             conn.disconnect()

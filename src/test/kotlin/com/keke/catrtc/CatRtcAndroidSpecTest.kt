@@ -94,7 +94,7 @@ class CatRtcAndroidSpecTest {
         val uri = CatLiveKitWebSocketTransport.buildRtcUri("wss://rtc-hz.example.com", jwt)
         assertTrue(uri.toString().startsWith("wss://rtc-hz.example.com/rtc?access_token="))
 
-        val router = CatRtcDualEngineRouter(CatRtcEngineImpl(), CatRtcEngineImpl())
+        val router = CatRtcDualEngineRouter(CatRtcEngineImpl(transport = DefaultAndroidLoopbackTransport()), CatRtcEngineImpl(transport = DefaultAndroidLoopbackTransport()))
         var finalCode = -1
         router.joinRoom(
             CatRtcSessionConfig(
