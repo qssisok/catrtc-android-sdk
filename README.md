@@ -10,7 +10,7 @@
 
 ~~~kotlin
 maven {
-    url = uri("https://qssisok.github.io/CatRTCKit/maven")
+    url = uri("https://qssisok.github.io/catrtc-ios-sdk/maven")
     content { includeGroup("com.keke.catrtc") }
 }
 maven {
@@ -107,4 +107,4 @@ class RoomAudio(
 
 **跨端验证范围**　Android 15 模拟器和 iPhone 真机在独立测试房完成了媒体路由、麦位控制、静音、加密收发和监控核对。模拟器的虚拟麦克风在长时间采集时曾返回全零样本，独立 AudioRecord 应用中也能复现。连续双向测试使用测试应用在安卓录音回调叠加的已知语音，正式包不带测试音。请在目标真机上复核长时采集、外放回声和听感。
 
-[三端指南](https://qssisok.github.io/CatRTCKit/) · [提交问题](https://github.com/qssisok/catrtc-android-sdk/issues)
+[三端指南](https://qssisok.github.io/catrtc-ios-sdk/) · [提交问题](https://github.com/qssisok/catrtc-android-sdk/issues)

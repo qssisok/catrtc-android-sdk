@@ -84,7 +84,7 @@ jobs:
           # Validate main against its own build. Release tags must resolve from the public feed.
           if not os.environ["GITHUB_REF"].startswith("refs/tags/"):
               candidate = (Path(os.environ["RUNNER_TEMP"]) / "candidate").as_uri()
-              repo = repo.replace("https://qssisok.github.io/CatRTCKit/maven", candidate)
+              repo = repo.replace("https://qssisok.github.io/catrtc-ios-sdk/maven", candidate)
               assert candidate in repo
           Path("settings.gradle.kts").write_text("""
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
@@ -156,7 +156,7 @@ jobs:
             release_args+=(--prerelease)
             (cd repository && zip -qr ../catrtc-maven.zip com)
           else
-            curl -fsSL --retry 3 "https://qssisok.github.io/CatRTCKit/releases/android/$version/catrtc-maven.zip" -o catrtc-maven.zip
+            curl -fsSL --retry 3 "https://qssisok.github.io/catrtc-ios-sdk/releases/android/$version/catrtc-maven.zip" -o catrtc-maven.zip
             sha256sum -c ".github/release/$version.sha256"
             unzip -q catrtc-maven.zip -d verified
             test -s "verified/$root/catrtc-android-sdk-$version.aar"
