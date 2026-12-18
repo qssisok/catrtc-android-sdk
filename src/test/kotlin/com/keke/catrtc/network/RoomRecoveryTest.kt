@@ -1,0 +1,44 @@
+package com.keke.catrtc.network
+
+import com.keke.catrtc.CatRole
+import com.keke.catrtc.CatRtcSessionConfig
+import io.livekit.android.events.DisconnectReason
+import io.livekit.android.room.network.ReconnectContext
+import org.junit.Assert.*
+import org.junit.Test
+import kotlin.time.Duration
+
+class RoomRecoveryTest {
+    private val attempt = ReconnectContext(0, Duration.ZERO)
+    private val session = CatRtcSessionConfig("catrtc", "123", "456", "token", "ws://example.com", null, null,
+        encryptionKey = "test", encryptionSalt = "test")
+
+    @Test fun retainsNativePolicyWhileConnected() {
+        val policy = RoomRecovery({ false })
+        assertNotNull(policy.getNextRetryDelay(attempt))
+        assertFalse(policy.canRecover(DisconnectReason.UNKNOWN_REASON))
+    }
+
+    @Test fun offlineStopsNativeSocketsAndNeverOverridesRemovalOrDuplicate() {
+        val policy = RoomRecovery({ true })
+        assertNull(policy.getNextRetryDelay(attempt))
+        for (reason in DisconnectReason.values()) {
+            assertEquals(reason.name, reason == DisconnectReason.UNKNOWN_REASON, policy.canRecover(reason))
+        }
+    }
+
+    @Test fun neverResumesAnOldSeatOrMutedMic() {
+        assertFalse(RoomRecovery.resumeMic(CatRole.AUDIENCE, true, true))
+        assertFalse(RoomRecovery.resumeMic(CatRole.BROADCASTER, true, false))
+        assertFalse(RoomRecovery.resumeMic(CatRole.BROADCASTER, false, true))
+        assertTrue(RoomRecovery.resumeMic(CatRole.BROADCASTER, true, true))
+    }
+
+    @Test fun rejectsChangedIdentityProviderOrDowngrade() {
+        assertTrue(RoomRecovery.matches(session, session.copy(token = "new")))
+        assertFalse(RoomRecovery.matches(session, session.copy(uid = "999")))
+        assertFalse(RoomRecovery.matches(session, session.copy(roomId = "789")))
+        assertFalse(RoomRecovery.matches(session, session.copy(provider = "agora")))
+        assertFalse(RoomRecovery.matches(session, session.copy(encryptionKey = null, encryptionSalt = null)))
+    }
+}

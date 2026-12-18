@@ -15,6 +15,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import livekit.org.webrtc.AudioTrackSink
 import livekit.org.webrtc.RTCStats
 import livekit.org.webrtc.RTCStatsReport
+import org.json.JSONArray
 import org.json.JSONObject
 import java.nio.ByteOrder
 import kotlin.math.log10
@@ -37,10 +38,24 @@ data class CatMediaSample(
     var echoRecoveryCount: Int = 0
         internal set
 
+    var remoteAudio: List<CatRemoteAudioSample> = emptyList()
+        internal set
+    /** WebRTC render reference before OS volume and physical output. */
+    var renderLevel: Int? = null
+        internal set
+    var renderFrames: Long = 0
+        internal set
+    var playbackInterrupted: Boolean = false
+        internal set
+
     internal fun toJson() = JSONObject().apply {
         put("role", if (role == CatRole.BROADCASTER) "broadcaster" else "audience")
         put("muted", muted)
         put("audio_level", audioLevel)
+        put("capture_level", captureLevel)
+        if (remoteAudio.isNotEmpty()) put("remote_audio", JSONArray().apply {
+            remoteAudio.take(64).forEach { put(it.toJson()) }
+        })
         put("aec_enabled", aecEnabled)
         put("tx_bitrate_kbps", txKbps)
         put("rx_bitrate_kbps", rxKbps)
@@ -114,7 +129,6 @@ internal class PcmMeter {
 internal class CatMediaStatistics(context: Context) {
     val speech = RoomSpeechMonitor()
     val mic = PcmMeter()
-    val playback = PcmMeter()
     private val tx = RtpWindow()
     private val rx = RtpWindow()
     private val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -160,7 +174,11 @@ internal class CatMediaStatistics(context: Context) {
         }
     }.getOrNull()
 
-    suspend fun sample(room: Room, role: CatRole, sending: Boolean, receiving: Boolean, media: Boolean) = coroutineScope {
+    suspend fun sample(
+        room: Room, role: CatRole, sending: Boolean, receiving: Boolean, media: Boolean,
+        incoming: () -> Map<String, List<PcmMeter.Reading>> = { emptyMap() },
+        playback: RemotePlayback = RemotePlayback()
+    ) = coroutineScope {
         val outbound = async { if (sending) report(room, true) else emptyList() }
         val inbound = async { if (receiving) report(room, false) else emptyList() }
         val up = outbound.await()
@@ -177,7 +195,11 @@ internal class CatMediaStatistics(context: Context) {
         val txLoss = feedback.mapNotNull { it.n("fractionLost")?.toDouble() }.filter { it in 0.0..1.0 }.maxOrNull()
         val cap = mic.take()
         val sent = speech.take()
-        val decoded = playback.take()
+        val streams = incoming()
+        val readings = streams.values.flatten()
+        val decoded = PcmMeter.Reading(readings.mapNotNull { it.level }.maxOrNull(),
+            readings.mapNotNull { it.rate }.maxOrNull(), readings.sumOf { it.frames })
+        val rendered = speech.takeRender()
         val mode = when (val actual = audio.mode) {
             AudioManager.MODE_NORMAL -> "MODE_NORMAL"
             AudioManager.MODE_IN_COMMUNICATION -> "MODE_IN_COMMUNICATION"
@@ -193,6 +215,10 @@ internal class CatMediaStatistics(context: Context) {
         CatMediaSample(role, !sending, (if (media) sent.level else cap.level).takeIf { sending }, txRate, rxRate, txLoss?.times(100),
             loss, rtt, jitter, mode, route(input), route(device?.type), cap.rate ?: decoded.rate,
             connection(), decoded.frames, decoded.level).also {
+            it.remoteAudio = java.util.Collections.unmodifiableList(playback.snapshot(streams))
+            it.playbackInterrupted = playback.interrupted
+            it.renderFrames = rendered.frames
+            it.renderLevel = rendered.level
             if (sending) {
                 it.captureLevel = cap.level
                 it.aecEnabled = sent.echo

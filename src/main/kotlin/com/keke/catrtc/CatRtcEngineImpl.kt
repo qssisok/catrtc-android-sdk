@@ -13,6 +13,7 @@ import com.keke.catrtc.audio.CatNativeOboeBridge
 import com.keke.catrtc.audio.EffectiveAiNsTier
 import com.keke.catrtc.crypto.CatFrameCryptor
 import com.keke.catrtc.network.CatGatewayClient
+import com.keke.catrtc.network.CatRoomRoute
 import com.keke.catrtc.network.CatTokenExpiryScheduler
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -29,6 +30,7 @@ object CatErrorCode {
     const val WS_SIGNAL_TIMEOUT = 2001
     const val ICE_MEDIA_FAILED = 2002
     const val TOKEN_EXPIRED = 2003
+    const val ROUTE_CHANGED = 2004
 }
 
 interface CatAndroidSignalTransport {
@@ -55,9 +57,16 @@ class CatRtcEngineImpl(
 
     /** Optional per-second real media snapshot, delivered on the main thread. */
     @Volatile var onMediaSample: ((CatMediaSample) -> Unit)? = null
+    @Volatile var onRemoteAudioSample: ((CatRemoteAudioSample) -> Unit)? = null
+    /** The server moved this room. Obtain a fresh session before joining the target engine. */
+    @Volatile var onRoomRouteChanged: ((CatRoomRoute) -> Unit)? = null
+    @Volatile var onMediaInterruption: ((Boolean) -> Unit)? = null
     private val online = if (transport == null) com.keke.catrtc.network.CatRoomTransport(
         requireNotNull(context) { "Android context required for RTC" }.applicationContext,
-        gatewayClient, { listener }, { onMediaSample?.invoke(it) }
+        gatewayClient, { listener }, { onMediaSample?.invoke(it) },
+        { onRemoteAudioSample?.invoke(it) }, { onMediaInterruption?.invoke(it) },
+        { route -> onRoomRouteChanged?.invoke(route)
+            ?: listener?.onConnectionFatalError(CatErrorCode.ROUTE_CHANGED, "room_route_changed") }
     ) else null
     private val transport by lazy { requireNotNull(transport) }
     private val oboeBridge by lazy { CatNativeOboeBridge() }
@@ -151,9 +160,11 @@ class CatRtcEngineImpl(
             if (consecutiveFailures >= 2 && gatewayClient != null) {
                 Thread {
                     runCatching {
-                        gatewayClient?.reportFallback(config.uid, config.roomId, CatErrorCode.WS_SIGNAL_TIMEOUT, "ws_connect_failed_twice")
+                        gatewayClient?.reportFallback(config.uid, config.roomId, CatErrorCode.WS_SIGNAL_TIMEOUT,
+                            "ws_connect_failed_twice", routeVersion = config.routeVersion)
                     }.getOrNull()?.let { fb ->
-                        if (fb.triggered && fb.newSession != null) {
+                        if (fb.triggered && fb.newSession != null && fb.provider == "agora" &&
+                            fb.routeVersion >= config.routeVersion && sessionConfig === config) {
                             onServerTriggeredAgoraFallback?.invoke(fb.newSession)
                         }
                     }
@@ -245,6 +256,25 @@ class CatRtcEngineImpl(
     override fun setMuteAllRemoteAudioStreams(mute: Boolean) {
         online?.let { it.muteRemote(mute); return }
         oboeBridge.setRemoteMuted(mute)
+    }
+
+    /** Local playback only. Each choice survives track replacement and full reconnection. */
+    fun setMuteRemoteAudioStream(uid: String, mute: Boolean) {
+        require(uid.isNotBlank())
+        online?.playback(uid, muted = mute)
+    }
+
+    fun setRemoteUserVolume(uid: String, volume: Int) {
+        require(uid.isNotBlank() && volume in 0..100)
+        online?.playback(uid, volume = volume)
+    }
+
+    /** Refresh now when a room switch notification arrives. */
+    fun refreshRoomRoute() { online?.refreshRoute() }
+
+    /** Call from a foreground user action after a permanent focus loss. */
+    fun resumeMediaAfterInterruption() {
+        online?.resumeMedia()
     }
 
     override fun changeSpeaker(isSpeaker: Boolean) {
@@ -359,46 +389,74 @@ class CatRtcEngineImpl(
     }
 }
 
-/**
- * Android 双引擎透明路由器：根据服务端下发 provider ("catrtc" | "agora") 自动切换引擎，并支持 <1.5s 无感热降级。
- */
+/** Dispatch only sessions confirmed by the room service. Invoke on the main thread. */
 class CatRtcDualEngineRouter(
     private val catEngine: ICatRtcEngine,
     private val agoraEngine: ICatRtcEngine
 ) {
     var activeProvider: String = "catrtc"
         private set
+    var routeVersion: Long = 0
+        private set
+    private var room: String? = null
+    private var user: String? = null
+    private var pending = false
+    private var joined = false
 
     val currentEngine: ICatRtcEngine
         get() = if (activeProvider == "catrtc") catEngine else agoraEngine
 
     fun joinRoom(config: CatRtcSessionConfig, callback: (Int) -> Unit) {
-        if (activeProvider != config.provider) {
-            val prev = currentEngine
-            activeProvider = config.provider
-            prev.leaveChannel {
-                currentEngine.joinRoomAudio(config, callback)
-            }
-            return
-        }
-        currentEngine.joinRoomAudio(config, callback)
+        dispatch(config, false, CatRole.AUDIENCE, true, callback)
     }
 
-    fun hotSwitchProvider(newConfig: CatRtcSessionConfig, role: CatRole, micMuted: Boolean, callback: ((Int) -> Unit)? = null) {
-        val old = currentEngine
-        activeProvider = newConfig.provider
-        val next = currentEngine
-        old.leaveChannel {
-            next.joinRoomAudio(newConfig) { code ->
-                if (code == CatErrorCode.OK && role == CatRole.BROADCASTER) {
-                    next.setRoleType(CatRole.BROADCASTER) { ok ->
+    fun hotSwitchProvider(
+        newConfig: CatRtcSessionConfig, role: CatRole, micMuted: Boolean,
+        callback: ((Int) -> Unit)? = null
+    ) {
+        dispatch(newConfig, true, role, micMuted, callback ?: {})
+    }
+
+    private fun dispatch(
+        config: CatRtcSessionConfig, switching: Boolean, role: CatRole, micMuted: Boolean, done: (Int) -> Unit
+    ) {
+        val sameSession = room == config.roomId && user == config.uid
+        val sameVersion = config.routeVersion > 0 && config.routeVersion == routeVersion
+        val stale = sameSession && (config.routeVersion < routeVersion ||
+            (sameVersion && config.provider != activeProvider))
+        if (pending || stale || (switching && !sameSession) ||
+            config.provider !in setOf("catrtc", "agora") || config.routeVersion < 0 ||
+            config.roomId.isBlank() || config.uid.isBlank() || config.token.isBlank()) {
+            done(CatErrorCode.ENGINE_UNINITIALIZED)
+            return
+        }
+        if (switching && sameVersion && joined) {
+            done(CatErrorCode.OK)
+            return
+        }
+        pending = true
+        fun finish(code: Int) {
+            pending = false
+            done(code)
+        }
+        fun connect() {
+            joined = false
+            activeProvider = config.provider
+            room = config.roomId
+            user = config.uid
+            routeVersion = config.routeVersion
+            val next = currentEngine
+            next.joinRoomAudio(config) { code ->
+                joined = code == CatErrorCode.OK
+                if (joined && role == CatRole.BROADCASTER) {
+                    next.setRoleType(role) { ok ->
                         if (ok) next.setMuteLocalAudioStream(micMuted)
-                        callback?.invoke(code)
+                        finish(if (ok) code else CatErrorCode.PUBLISH_UNAUTHORIZED)
                     }
-                } else {
-                    callback?.invoke(code)
-                }
+                } else finish(code)
             }
         }
+        if (joined || switching || activeProvider != config.provider) currentEngine.leaveChannel(::connect)
+        else connect()
     }
 }

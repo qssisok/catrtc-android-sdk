@@ -5,7 +5,7 @@ plugins {
 }
 
 group = "com.keke.catrtc"
-version = "1.0.1"
+version = "1.1.0"
 
 android {
     namespace = "com.keke.catrtc"

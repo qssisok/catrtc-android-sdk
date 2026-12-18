@@ -3,11 +3,13 @@ package com.keke.catrtc.network
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.media.MediaRecorder
 import android.os.SystemClock
+import android.net.ConnectivityManager
+import android.util.Log
 import com.keke.catrtc.*
 import io.livekit.android.*
-import io.livekit.android.audio.AudioFocusHandler
 import io.livekit.android.audio.AudioProcessorOptions
 import io.livekit.android.e2ee.BaseKeyProvider
 import io.livekit.android.e2ee.E2EEOptions
@@ -23,24 +25,46 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlin.math.roundToInt
 
+// apply callbacks mutate 'known'. A callback may synchronously leave the room.
+internal inline fun <T> syncRemoteSet(
+    known: Set<T>, snapshot: Set<T>, active: () -> Boolean, remove: (T) -> Unit, add: (T) -> Unit
+): Boolean {
+    for (value in known - snapshot) {
+        if (!active()) return false
+        remove(value)
+    }
+    for (value in snapshot) {
+        if (!active()) return false
+        if (value !in known) add(value)
+    }
+    return active()
+}
+
 /** Main-thread owner of one Room. A departed session cannot publish in a later room. */
 internal class CatRoomTransport(
     private val context: Context,
     private val gateway: CatGatewayClient?,
     private val listener: () -> CatRtcEventListener?,
-    private val onSample: (CatMediaSample) -> Unit
+    private val onSample: (CatMediaSample) -> Unit,
+    private val onRemoteSample: (CatRemoteAudioSample) -> Unit,
+    private val onInterruption: (Boolean) -> Unit,
+    private val onRouteChanged: (CatRoomRoute) -> Unit
 ) {
     private val main = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var current: Session? = null
     private var upload: Job? = null
-    private var remoteMuted = false
+    private data class BoundAudio(val uid: String, val meter: PcmMeter = PcmMeter())
 
     private inner class Session(var config: CatRtcSessionConfig, val media: Boolean) {
         val job = SupervisorJob()
         val scope = CoroutineScope(job + Dispatchers.Main.immediate)
         val micLock = Mutex()
         val peers = mutableSetOf<String>()
-        val meters = CatMediaStatistics(context)
+        var meters = CatMediaStatistics(context)
+        var recovering = false
+        var recoveryNotBefore = 0L
+        var observing: Job? = null
+        var measuring: Job? = null
         var room: Room? = null
         var ready = false
         var role = if (media) CatRole.AUDIENCE else CatRole.BROADCASTER
@@ -48,7 +72,10 @@ internal class CatRoomTransport(
         var wantsMic = false
         var mic: LocalAudioTrack? = null
         var reminder: Job? = null
-        val remoteTracks = mutableSetOf<RemoteAudioTrack>()
+        val remoteTracks = mutableMapOf<RemoteAudioTrack, BoundAudio>()
+        val playback = RemotePlayback()
+        var focus: MediaFocus? = null
+        var routeQuery: Job? = null
         fun detachMic() {
             meters.speech.stop()
             mic?.removeSink(meters.speech.input)
@@ -68,15 +95,52 @@ internal class CatRoomTransport(
         fun peer(id: String?) {
             if (id != null && peers.add(id)) listener()?.onRemoteUserJoined(id)
         }
-        fun subscribe(track: Track) {
-            if (track is RemoteAudioTrack && remoteTracks.add(track)) {
-                track.setVolume(if (remoteMuted) 0.0 else 1.0)
-                track.addSink(meters.playback.sink)
+        fun forgetPeer(id: String?) {
+            if (id != null && peers.remove(id)) listener()?.onRemoteUserLeft(id, 0)
+        }
+        // Full reconnect drops old participants and restores them from JoinResponse.
+        // LiveKit need not emit ParticipantConnected for each restored identity.
+        fun syncRemotes(source: Room): Boolean {
+            val participants = source.remoteParticipants.values.toList()
+            val ids = participants.mapNotNullTo(mutableSetOf()) { it.identity?.value }
+            fun active() = current === this && room === source
+            if (!syncRemoteSet(peers, ids, ::active, ::forgetPeer, ::peer)) return false
+            val tracks = mutableMapOf<RemoteAudioTrack, String>()
+            participants.forEach { participant ->
+                val uid = participant.identity?.value ?: return@forEach
+                for (publication in participant.trackPublications.values) {
+                    if (!publication.subscribed) continue
+                    val track = publication.track as? RemoteAudioTrack ?: continue
+                    tracks[track] = uid
+                }
             }
+            if (!syncRemoteSet(remoteTracks.keys, tracks.keys, ::active, ::unsubscribe) {
+                    subscribe(it, tracks.getValue(it))
+                }) return false
+            // Native partial reconnects may reuse a track while resetting its gain.
+            applyPlayback()
+            return true
+        }
+        fun subscribe(track: Track, uid: String?) {
+            if (track !is RemoteAudioTrack || uid.isNullOrBlank() || track in remoteTracks) return
+            val binding = BoundAudio(uid)
+            remoteTracks[track] = binding
+            track.setVolume(playback.gain(uid))
+            track.addSink(binding.meter.sink)
         }
         fun unsubscribe(track: Track) {
-            if (track is RemoteAudioTrack && remoteTracks.remove(track)) track.removeSink(meters.playback.sink)
+            if (track !is RemoteAudioTrack) return
+            val binding = remoteTracks.remove(track) ?: return
+            track.removeSink(binding.meter.sink)
         }
+        fun applyPlayback(uid: String? = null) {
+            remoteTracks.forEach { (track, binding) ->
+                if (uid == null || uid == binding.uid) track.setVolume(playback.gain(binding.uid))
+            }
+        }
+        fun incoming(): Map<String, List<PcmMeter.Reading>> =
+            remoteTracks.values.groupBy({ it.uid }, { it.meter.take() })
+
         fun schedule() {
             reminder?.cancel()
             val exp = CatTokenExpiryScheduler.parseJwtExpirationUnix(config.token) ?: return
@@ -87,7 +151,9 @@ internal class CatRoomTransport(
         }
     }
 
-    private fun makeRoom(cfg: CatRtcSessionConfig, media: Boolean, speech: RoomSpeechMonitor): Room {
+    private fun makeRoom(cfg: CatRtcSessionConfig, s: Session): Room {
+        val media = s.media
+        val speech = s.meters.speech
         LiveKit.init(context)
         val encryption = cfg.encryptionKey?.let { key ->
             val salt = requireNotNull(cfg.encryptionSalt)
@@ -113,7 +179,11 @@ internal class CatRoomTransport(
                 capturePostProcessor = speech.post,
                 renderPreProcessor = if (capture.echoCancellation) speech.render else null
             ),
-            audioHandler = AudioFocusHandler(context),
+            audioHandler = MediaFocus(context) { source, change ->
+                main.launch(Dispatchers.Main) {
+                    if (current === s && s.focus === source) focusChanged(s, change)
+                }
+            }.also { s.focus = it },
             disableCommunicationModeWorkaround = true,
             disableAudioPrewarming = true,
             javaAudioDeviceModuleCustomizer = {
@@ -124,7 +194,11 @@ internal class CatRoomTransport(
                     .setUseHardwareNoiseSuppressor(false)
             }
         ) else AudioOptions(disableAudioPrewarming = true)
-        return LiveKit.create(context, RoomOptions(e2eeOptions = encryption,
+        val recovery = if (media && gateway != null) {
+            val network = context.getSystemService(ConnectivityManager::class.java)
+            RoomRecovery(offline = { network?.activeNetwork == null })
+        } else null
+        return LiveKit.create(context, RoomOptions(e2eeOptions = encryption, reconnectPolicy = recovery,
             audioTrackCaptureDefaults = capture, audioTrackPublishDefaults = publish),
             LiveKitOverrides(audioOptions = audio))
     }
@@ -143,16 +217,7 @@ internal class CatRoomTransport(
             session.scope.launch connect@{
                 for (endpoint in listOfNotNull(cfg.wsUrl, cfg.backupWsUrl).distinct().filter { it.isNotBlank() }) {
                     try {
-                        val room = makeRoom(cfg, media, session.meters.speech)
-                        session.room = room
-                        withTimeout(15000) {
-                            room.connect(endpoint, cfg.token, ConnectOptions(autoSubscribe = true, singlePeerConnection = false))
-                            // The signal handshake can finish before the initial ICE connection.
-                            while (room.state == Room.State.CONNECTING || room.state == Room.State.RECONNECTING) delay(25)
-                        }
-                        ensureActive()
-                        check(room.state == Room.State.CONNECTED && room.name == cfg.roomId &&
-                            room.localParticipant.identity?.value == cfg.uid)
+                        connectRoom(session, cfg, endpoint)
                     } catch (e: Exception) {
                         if (!isActive) {
                             callback(CatErrorCode.ENGINE_UNINITIALIZED)
@@ -173,21 +238,22 @@ internal class CatRoomTransport(
                 }
                 session.ready = true
                 session.schedule()
-                launch { room.events.collect { if (current === session) event(session, room, it) } }
+                observe(session, room)
+                if (gateway != null && media) session.scope.launch {
+                    while (isActive) {
+                        delay(10_000)
+                        if (current === session) queryRoute(session)
+                    }
+                }
                 enqueue(cfg, "join", session.meters.sample(room, session.role, false, false, media))
-                launch { stats(session, room) }
                 listener()?.onJoinedRoom(cfg.roomId, cfg.uid, (SystemClock.elapsedRealtime() - start).toInt())
                 if (current !== session) {
                     callback(CatErrorCode.ENGINE_UNINITIALIZED)
                     return@connect
                 }
-                room.remoteParticipants.values.toList().forEach { peer ->
-                    session.peer(peer.identity?.value)
-                    if (current !== session) {
-                        callback(CatErrorCode.ENGINE_UNINITIALIZED)
-                        return@connect
-                    }
-                    peer.trackPublications.values.forEach { it.track?.let(session::subscribe) }
+                if (!session.syncRemotes(room)) {
+                    callback(CatErrorCode.ENGINE_UNINITIALIZED)
+                    return@connect
                 }
                 if (!media) mute(false)
                 callback(CatErrorCode.OK)
@@ -195,13 +261,115 @@ internal class CatRoomTransport(
         }
     }
 
+    private suspend fun connectRoom(s: Session, cfg: CatRtcSessionConfig, endpoint: String) {
+        val room = makeRoom(cfg, s)
+        s.room = room
+        withTimeout(15_000) {
+            room.connect(endpoint, cfg.token, ConnectOptions(autoSubscribe = true, singlePeerConnection = false))
+            while (room.state == Room.State.CONNECTING || room.state == Room.State.RECONNECTING) delay(25)
+        }
+        currentCoroutineContext().ensureActive()
+        check(room.state == Room.State.CONNECTED && room.name == cfg.roomId &&
+            room.localParticipant.identity?.value == cfg.uid)
+    }
+
+    private fun observe(s: Session, room: Room) {
+        s.observing = s.scope.launch {
+            room.events.collect { if (current === s && s.room === room) event(s, room, it) }
+        }
+        s.measuring = s.scope.launch { stats(s, room) }
+    }
+
+    fun refreshRoute() {
+        main.launch { current?.takeIf { it.media && it.ready }?.let(::queryRoute) }
+    }
+
+    private fun queryRoute(s: Session) {
+        val client = gateway ?: return
+        if (s.recovering || s.routeQuery?.isActive == true) return
+        s.routeQuery = s.scope.launch {
+            val cfg = s.config
+            val route = try {
+                withContext(Dispatchers.IO) { client.fetchRoute(cfg.uid, cfg.roomId) }
+            } catch (_: Exception) {
+                // Losing access to the control plane must not split the media room.
+                return@launch
+            }
+            if (current === s && !s.recovering) verifyRoute(s, route)
+        }
+    }
+
+    private fun verifyRoute(s: Session, route: CatRoomRoute): Boolean {
+        if (route.roomId != s.config.roomId || route.routeVersion <= s.config.routeVersion) return true
+        if (route.provider == s.config.provider) {
+            s.config = s.config.copy(routeVersion = route.routeVersion)
+            return true
+        }
+        close(s)
+        onRouteChanged(route)
+        return false
+    }
+
+    private fun recover(s: Session, old: Room, client: CatGatewayClient) {
+        val original = s.config
+        s.recovering = true
+        s.recoveryNotBefore = SystemClock.elapsedRealtime() + RoomRecovery.WINDOW_MS
+        ++s.intent // invalidate in-flight publications, keep the user's latest mute choice
+        s.reminder?.cancel()
+        s.observing?.cancel()
+        s.measuring?.cancel()
+        s.room = null
+        s.detachMic()
+        s.remoteTracks.keys.toList().forEach(s::unsubscribe)
+        s.focus = null
+        old.release()
+        s.meters = CatMediaStatistics(context)
+        s.scope.launch {
+            val network = context.getSystemService(ConnectivityManager::class.java)
+            var phase = "network"
+            try {
+                withTimeout(RoomRecovery.WINDOW_MS) {
+                    while (network?.activeNetwork == null) delay(200)
+                    // Query the current grant. Never pass a seat hint or replay the old JWT.
+                    phase = "authorization"
+                    val fresh = withContext(Dispatchers.IO) {
+                        client.fetchTokenSession(original.uid, original.roomId)
+                    }
+                    ensureActive()
+                    if (current !== s || !verifyRoute(s, CatRoomRoute(fresh.roomId, fresh.provider, fresh.routeVersion))) {
+                        return@withTimeout
+                    }
+                    check(RoomRecovery.matches(original, fresh))
+                    phase = "connect"
+                    connectRoom(s, fresh, requireNotNull(fresh.wsUrl))
+                    s.config = fresh
+                }
+            } catch (e: Exception) {
+                if (current !== s || !isActive) return@launch
+                Log.w("CatRTC", "room_recovery_failed stage=$phase type=${e.javaClass.simpleName}")
+                close(s)
+                listener()?.onConnectionFatalError(CatErrorCode.ICE_MEDIA_FAILED, "room_recovery_failed_$phase")
+                return@launch
+            }
+            val room = s.room ?: return@launch
+            s.recovering = false
+            s.schedule()
+            observe(s, room)
+            if (!s.allowed()) {
+                s.role = CatRole.AUDIENCE
+                s.wantsMic = false
+            }
+            if (!s.syncRemotes(room)) return@launch
+            if (RoomRecovery.resumeMic(s.role, s.wantsMic, s.allowed())) mute(false)
+            Log.i("CatRTC", "room_recovered")
+        }
+    }
+
     private fun event(s: Session, room: Room, e: RoomEvent) {
         when (e) {
             is RoomEvent.ParticipantConnected -> s.peer(e.participant.identity?.value)
-            is RoomEvent.ParticipantDisconnected -> e.participant.identity?.value?.let {
-                if (s.peers.remove(it)) listener()?.onRemoteUserLeft(it, 0)
-            }
-            is RoomEvent.TrackSubscribed -> s.subscribe(e.track)
+            is RoomEvent.ParticipantDisconnected -> s.forgetPeer(e.participant.identity?.value)
+            is RoomEvent.TrackSubscribed -> s.subscribe(e.track, e.participant.identity?.value)
             is RoomEvent.TrackUnsubscribed -> s.unsubscribe(e.track)
             is RoomEvent.TrackMuted -> if (e.participant is RemoteParticipant && e.publication.kind == Track.Kind.AUDIO)
                 e.participant.identity?.value?.let { listener()?.onRemoteAudioMuted(it, true) }
@@ -211,7 +379,10 @@ internal class CatRoomTransport(
                 e.participant.identity?.value?.let { listener()?.onRemoteAudioMuted(it, false) }
             }
             is RoomEvent.TrackPublished -> if (e.participant === room.localParticipant) reconcileMic(s)
-            is RoomEvent.Reconnected -> reconcileMic(s)
+            is RoomEvent.Reconnected -> {
+                reconcileMic(s)
+                s.syncRemotes(room)
+            }
             is RoomEvent.ParticipantPermissionsChanged -> if (e.participant === room.localParticipant &&
                 !s.allowed(e.newPermissions)) {
                 s.role = CatRole.AUDIENCE
@@ -221,8 +392,14 @@ internal class CatRoomTransport(
                 CatSpeakerVolume(it.identity?.value ?: return@mapNotNull null, (it.audioLevel * 255).roundToInt().coerceIn(0, 255))
             })
             is RoomEvent.Disconnected -> {
-                close(s)
-                listener()?.onConnectionFatalError(CatErrorCode.ICE_MEDIA_FAILED, "room_disconnected")
+                val retry = (room.reconnectPolicy as? RoomRecovery)?.canRecover(e.reason) == true &&
+                    SystemClock.elapsedRealtime() >= s.recoveryNotBefore
+                Log.w("CatRTC", "room_disconnected reason=${e.reason.name} recover=$retry")
+                if (retry && gateway != null) recover(s, room, gateway)
+                else {
+                    close(s)
+                    listener()?.onConnectionFatalError(CatErrorCode.ICE_MEDIA_FAILED, "room_disconnected_${e.reason.name}")
+                }
             }
             else -> Unit
         }
@@ -243,13 +420,18 @@ internal class CatRoomTransport(
     private fun reconcileMic(s: Session) {
         if (!s.sending()) return
         val drop = s.role == CatRole.AUDIENCE || !s.allowed()
-        if (drop || !s.wantsMic) stop(s, drop)
+        if (drop || !s.wantsMic || s.playback.interrupted) {
+            val restore = !drop && s.wantsMic
+            stop(s, drop)
+            s.wantsMic = restore
+        }
     }
 
     private fun stop(s: Session, unpublish: Boolean, done: (Boolean) -> Unit = {}) {
         ++s.intent
         s.wantsMic = false
         s.meters.speech.stop()
+        if (s.recovering) { done(true); return }
         s.room?.setMicrophoneMute(true)
         s.scope.launch {
             val ok = try {
@@ -282,12 +464,13 @@ internal class CatRoomTransport(
                 listener()?.onConnectionFatalError(CatErrorCode.MIC_PERMISSION_DENIED, "record_audio_denied")
                 return@launch
             }
+            if (s.recovering || s.playback.interrupted) { s.wantsMic = true; return@launch }
             val ticket = ++s.intent
             s.scope.launch {
                 s.micLock.withLock {
                     val room = s.room ?: return@withLock
                     val local = room.localParticipant
-                    fun valid() = current === s && s.intent == ticket && s.role == CatRole.BROADCASTER
+                    fun valid() = current === s && s.room === room && s.intent == ticket && s.role == CatRole.BROADCASTER
                     var attempts = 40
                     while (valid() && !s.allowed() && attempts-- > 0) delay(75)
                     if (!valid()) return@withLock
@@ -326,8 +509,45 @@ internal class CatRoomTransport(
 
     fun muteRemote(muted: Boolean) {
         main.launch {
-            remoteMuted = muted
-            current?.remoteTracks?.forEach { it.setVolume(if (muted) 0.0 else 1.0) }
+            val s = current ?: return@launch
+            s.playback.allMuted = muted
+            s.applyPlayback()
+        }
+    }
+
+    fun playback(uid: String, muted: Boolean? = null, volume: Int? = null) {
+        main.launch {
+            val s = current ?: return@launch
+            if (uid == s.config.uid) return@launch
+            s.playback.update(uid, muted, volume)
+            s.applyPlayback(uid)
+        }
+    }
+
+    private fun focusChanged(s: Session, change: Int) {
+        if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) return
+        val lost = change < 0
+        if (lost == s.playback.interrupted) {
+            if (change == AudioManager.AUDIOFOCUS_LOSS) s.wantsMic = false
+            return
+        }
+        s.playback.interrupted = lost
+        s.applyPlayback()
+        if (lost && s.ready) {
+            val resume = change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT && s.wantsMic
+            stop(s, false)
+            s.wantsMic = resume
+        } else if (!lost && RoomRecovery.resumeMic(s.role, s.wantsMic, s.allowed())) {
+            mute(false)
+        }
+        if (current === s) onInterruption(lost)
+    }
+
+    fun resumeMedia() {
+        main.launch {
+            val s = current?.takeIf { it.playback.interrupted } ?: return@launch
+            val focus = s.focus ?: return@launch
+            focus.start()
         }
     }
 
@@ -343,18 +563,22 @@ internal class CatRoomTransport(
     }
 
     private suspend fun stats(s: Session, room: Room) {
-        while (current === s) {
+        while (current === s && s.room === room) {
             delay(1000)
             if (room.state != Room.State.CONNECTED) continue
             val listening = room.remoteParticipants.values.any { p ->
                 p.trackPublications.values.any { it.track is RemoteAudioTrack && it.subscribed && !it.muted }
             }
             val ticket = s.intent
-            val snap = s.meters.sample(room, s.role, s.sending(), listening, s.media)
-            if (current === s && ticket == s.intent && snap.role == s.role &&
+            val snap = s.meters.sample(room, s.role, s.sending(), listening, s.media, s::incoming, s.playback)
+            if (current === s && s.room === room && ticket == s.intent && snap.role == s.role &&
                 snap.muted == !s.sending()) {
                 enqueue(s.config, "stats", snap)
                 onSample(snap)
+                for (remote in snap.remoteAudio) {
+                    if (current !== s || s.room !== room) break
+                    onRemoteSample(remote)
+                }
             }
         }
     }
@@ -374,7 +598,8 @@ internal class CatRoomTransport(
         current = null
         s.job.cancel()
         s.detachMic()
-        s.remoteTracks.toList().forEach(s::unsubscribe)
+        s.remoteTracks.keys.toList().forEach(s::unsubscribe)
+        s.focus = null
         s.room?.release()
         s.room = null
         if (s.ready) enqueue(s.config, "leave", null)

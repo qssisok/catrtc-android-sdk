@@ -39,6 +39,18 @@ internal class RoomSpeechMonitor {
     private var gain = 0.0
     private var corrected = 0
     private var peak = -1.0
+    private var renderPeak = -1.0
+    private var renderFrames = 0L
+
+    @Synchronized fun takeRender(): PcmMeter.Reading {
+        val level = if (renderFrames == 0L) null else
+            ((10 * log10(max(1e-10, renderPeak / (32768.0 * 32768.0))) + 60) * 100 / 60)
+                .roundToInt().coerceIn(0, 100)
+        return PcmMeter.Reading(level, null, renderFrames).also {
+            renderPeak = -1.0
+            renderFrames = 0
+        }
+    }
 
     data class Reading(val level: Int?, val echo: Boolean?, val correctedFrames: Int)
 
@@ -115,6 +127,16 @@ internal class RoomSpeechMonitor {
     val post: AudioProcessorInterface = Tap(false)
 
     private fun reference(data: ByteBuffer, rate: Int, size: Int) {
+        var sum = 0.0
+        for (i in 0 until size) {
+            val v = data.getFloat(data.position() + i * 4).toDouble()
+            sum += v * v
+        }
+        synchronized(this) {
+            renderPeak = max(renderPeak, sum / size)
+            renderFrames += size
+            if (!enabled || !aec) return
+        }
         val frequency = analyzer.detect(data, rate, size)
         val now = System.nanoTime()
         synchronized(this) {
