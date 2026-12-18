@@ -36,7 +36,7 @@ class CatLiveKitWebSocketTransport(
                 .replaceFirst("^https://".toRegex(), "wss://")
             val rtcPath = if (cleanBase.endsWith("/rtc")) cleanBase else "$cleanBase/rtc"
             val encToken = URLEncoder.encode(token, "UTF-8")
-            return URI.create("$rtcPath?access_token=$encToken&auto_subscribe=1&sdk=android&version=1.0.0&protocol=15")
+            return URI.create("$rtcPath?access_token=$encToken&auto_subscribe=1&sdk=android&version=${com.keke.catrtc.BuildConfig.SDK_VERSION}&protocol=15")
         }
     }
 

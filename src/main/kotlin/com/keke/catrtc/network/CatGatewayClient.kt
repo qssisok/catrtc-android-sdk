@@ -38,7 +38,7 @@ class CatGatewayClient(private val baseUrl: String) {
             put("room_id", roomId)
             put("scene", scene)
             put("platform", "android")
-            put("sdk_version", "1.0.0")
+            put("sdk_version", com.keke.catrtc.BuildConfig.SDK_VERSION)
             put("device_model", deviceModel)
             put("os_version", osVersion)
             put("prefer_sound_card", preferSoundCard)

@@ -28,10 +28,20 @@ data class CatMediaSample(
     val route: String?, val sampleRateHz: Int?, val network: String?,
     val decodedFrames: Long, val decodedLevel: Int?
 ) {
+    /** Pre-processing level for comparison with the actual uplink. Local diagnostics only. */
+    var captureLevel: Int? = null
+        internal set
+    var aecEnabled: Boolean? = null
+        internal set
+    /** Number of 10 ms blocks protected in the last measurement interval. */
+    var echoRecoveryCount: Int = 0
+        internal set
+
     internal fun toJson() = JSONObject().apply {
         put("role", if (role == CatRole.BROADCASTER) "broadcaster" else "audience")
         put("muted", muted)
         put("audio_level", audioLevel)
+        put("aec_enabled", aecEnabled)
         put("tx_bitrate_kbps", txKbps)
         put("rx_bitrate_kbps", rxKbps)
         put("tx_loss_pct", txLossPct)
@@ -102,6 +112,7 @@ internal class PcmMeter {
 }
 
 internal class CatMediaStatistics(context: Context) {
+    val speech = RoomSpeechMonitor()
     val mic = PcmMeter()
     val playback = PcmMeter()
     private val tx = RtpWindow()
@@ -165,6 +176,7 @@ internal class CatMediaStatistics(context: Context) {
             ?: feedback.mapNotNull { ms(it.n("jitter")) }.maxOrNull()
         val txLoss = feedback.mapNotNull { it.n("fractionLost")?.toDouble() }.filter { it in 0.0..1.0 }.maxOrNull()
         val cap = mic.take()
+        val sent = speech.take()
         val decoded = playback.take()
         val mode = when (val actual = audio.mode) {
             AudioManager.MODE_NORMAL -> "MODE_NORMAL"
@@ -178,8 +190,14 @@ internal class CatMediaStatistics(context: Context) {
         val input = if (sending) runCatching {
             audio.activeRecordingConfigurations.singleOrNull()?.audioDevice?.type
         }.getOrNull() else null
-        CatMediaSample(role, !sending, cap.level.takeIf { sending }, txRate, rxRate, txLoss?.times(100),
+        CatMediaSample(role, !sending, (if (media) sent.level else cap.level).takeIf { sending }, txRate, rxRate, txLoss?.times(100),
             loss, rtt, jitter, mode, route(input), route(device?.type), cap.rate ?: decoded.rate,
-            connection(), decoded.frames, decoded.level)
+            connection(), decoded.frames, decoded.level).also {
+            if (sending) {
+                it.captureLevel = cap.level
+                it.aecEnabled = sent.echo
+                it.echoRecoveryCount = sent.correctedFrames
+            }
+        }
     }
 }

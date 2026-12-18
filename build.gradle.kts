@@ -5,7 +5,7 @@ plugins {
 }
 
 group = "com.keke.catrtc"
-version = "1.0.0"
+version = "1.0.1"
 
 android {
     namespace = "com.keke.catrtc"
@@ -14,6 +14,7 @@ android {
 
     defaultConfig {
         minSdk = 26
+        buildConfigField("String", "SDK_VERSION", "\"${project.version}\"")
         consumerProguardFiles("consumer-rules.pro")
 
         externalNativeBuild {
@@ -29,6 +30,7 @@ android {
 
     buildFeatures {
         prefab = true
+        buildConfig = true
     }
 
     externalNativeBuild {
@@ -69,7 +71,7 @@ afterEvaluate {
                 from(components["release"])
                 groupId = "com.keke.catrtc"
                 artifactId = "catrtc-android-sdk"
-                version = "1.0.0"
+                version = project.version.toString()
 
                 pom {
                     name.set("CatRTC Android SDK")
