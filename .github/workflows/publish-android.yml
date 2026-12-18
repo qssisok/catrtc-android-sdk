@@ -20,6 +20,9 @@ jobs:
         with:
           gradle-version: '8.7'
       - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+          log-accepted-android-sdk-licenses: false
       - name: Install native toolchain
         run: sdkmanager --install "cmake;3.22.1" "ndk;27.2.12479018" "platforms;android-34"
       - name: Test and build Maven distribution
