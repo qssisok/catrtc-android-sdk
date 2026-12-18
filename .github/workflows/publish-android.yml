@@ -37,6 +37,66 @@ jobs:
           name: android-maven
           path: build/distribution/
           if-no-files-found: error
+  consumer:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+          cache-disabled: true
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-34'
+          log-accepted-android-sdk-licenses: false
+      - name: Compile README examples and check packaged native libraries
+        run: |
+          mkdir -p "$RUNNER_TEMP/consumer/src/main/java"
+          cp README.md "$RUNNER_TEMP/consumer"
+          cd "$RUNNER_TEMP/consumer"
+          python3 - <<'PY'
+          from pathlib import Path
+          repo, deps, source = [s.split("~~~")[0] for s in Path("README.md").read_text().split("~~~kotlin\n")[1:]]
+          Path("settings.gradle.kts").write_text("""
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+          """ + repo + "\n    }\n}\n")
+          Path("build.gradle.kts").write_text("""
+          plugins {
+              id("com.android.application") version "8.5.2"
+              kotlin("android") version "1.9.24"
+          }
+          android {
+              namespace = "org.example.consumer"
+              compileSdk = 34
+              defaultConfig {
+                  minSdk = 26
+                  ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
+              }
+          }
+          """ + deps)
+          Path("gradle.properties").write_text("android.useAndroidX=true\norg.gradle.jvmargs=-Xmx2g\n")
+          Path("src/main/AndroidManifest.xml").write_text("<manifest><application/></manifest>")
+          Path("src/main/java/Room.kt").write_text(source)
+          PY
+          gradle assembleDebug
+          apk=$(find build/outputs/apk/debug -name '*.apk' -print -quit)
+          for abi in arm64-v8a armeabi-v7a; do
+            for lib in libcatrtc_oboe.so liboboe.so libc++_shared.so; do
+              unzip -Z1 "$apk" | grep -Fx "lib/$abi/$lib"
+            done
+          done
   publish:
     needs: package
     if: startsWith(github.ref, 'refs/tags/v')
