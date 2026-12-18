@@ -27,7 +27,17 @@ jobs:
         run: sdkmanager --install "cmake;3.22.1" "ndk;27.2.12479018" "platforms;android-34"
       - name: Test and build Maven distribution
         run: |
-          gradle testDebugUnitTest publishReleasePublicationToDistributionRepository
+          set -o pipefail
+          # Hosted runners can share a rate-limited Central IP. Keep the mirror CI-only.
+          cp settings.gradle.kts "$RUNNER_TEMP/original-settings.kts"
+          sed -i 's|mavenCentral()|maven("https://maven-central.storage-download.googleapis.com/maven2/"); mavenCentral()|g' settings.gradle.kts
+          tasks=(testDebugUnitTest publishReleasePublicationToDistributionRepository)
+          if ! gradle --max-workers 3 "${tasks[@]}" 2>&1 | tee "$RUNNER_TEMP/gradle-build.log"; then
+            grep -Eq 'status code (429|5[0-9]{2})|Read timed out|Connection reset' "$RUNNER_TEMP/gradle-build.log" || exit 1
+            cp "$RUNNER_TEMP/original-settings.kts" settings.gradle.kts
+            sleep 20
+            gradle --max-workers 2 "${tasks[@]}"
+          fi
           aar=$(find build/distribution -name '*.aar' -print -quit)
           for abi in arm64-v8a armeabi-v7a; do
             unzip -Z1 "$aar" | grep -Fx "jni/$abi/libcatrtc_oboe.so"
@@ -101,7 +111,17 @@ jobs:
           Path("src/main/AndroidManifest.xml").write_text("<manifest><application/></manifest>")
           Path("src/main/java/Room.kt").write_text(source)
           PY
-          gradle assembleDebug
+          set -o pipefail
+          # Hosted runners can share a rate-limited Central IP. Keep the mirror CI-only.
+          cp settings.gradle.kts "$RUNNER_TEMP/original-settings.kts"
+          sed -i 's|mavenCentral()|maven("https://maven-central.storage-download.googleapis.com/maven2/"); mavenCentral()|g' settings.gradle.kts
+          tasks=(assembleDebug)
+          if ! gradle --max-workers 3 "${tasks[@]}" 2>&1 | tee "$RUNNER_TEMP/gradle-build.log"; then
+            grep -Eq 'status code (429|5[0-9]{2})|Read timed out|Connection reset' "$RUNNER_TEMP/gradle-build.log" || exit 1
+            cp "$RUNNER_TEMP/original-settings.kts" settings.gradle.kts
+            sleep 20
+            gradle --max-workers 2 "${tasks[@]}"
+          fi
           apk=$(find build/outputs/apk/debug -name '*.apk' -print -quit)
           for abi in arm64-v8a armeabi-v7a; do
             for lib in libcatrtc_oboe.so liboboe.so libc++_shared.so liblivekit_ffi.so liblkjingle_peerconnection_so.so; do
