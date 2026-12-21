@@ -755,7 +755,9 @@ internal class CatRoomTransport(
                         if (s.mic !== mic) {
                             s.detachMic()
                             s.mic = mic
-                            s.meters.budget = AudioBudget(s.config.audioProfile)
+                            // The same SSRC can outlive mute/resume. Android WebRTC
+                            // timestamps RTCP reports in Unix microseconds.
+                            s.meters.budget = AudioBudget(s.config.audioProfile, System.currentTimeMillis() * 1000.0)
                             AudioSenderBudget.apply(mic, s.config.audioProfile.ceilingKbps)
                             if (s.media) mic.setAudioBufferCallback(s.meters.speech.capture)
                             if (s.media && mic.options.echoCancellation) mic.addSink(s.meters.speech.input)
@@ -846,7 +848,7 @@ internal class CatRoomTransport(
             }
             val ticket = s.intent
             val snap = s.meters.sample(room, s.role, s.sending(), listening, s.media, s::incoming, s.playback,
-                s.sending() && !s.voiceMuted, s.mic?.options?.echoCancellation)
+                s.sending() && !s.voiceMuted, s.mic?.options?.echoCancellation, s.mic)
             if (current === s && s.room === room && ticket == s.intent && snap.role == s.role &&
                 snap.muted == (!s.sending() || s.voiceMuted)) {
                 val mic = s.mic

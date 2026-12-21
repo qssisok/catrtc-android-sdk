@@ -8,6 +8,7 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
 import io.livekit.android.room.Room
+import io.livekit.android.room.track.LocalAudioTrack
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -182,6 +183,27 @@ internal class PcmMeter {
     }
 }
 
+private fun RTCStats.n(k: String) = members[k] as? Number
+private fun RTCStats.audio() = (members["kind"] ?: members["mediaType"]) == "audio"
+
+/** Only for the current track's getStats(sender) result, never a room-wide guess. */
+internal fun currentSenderFeedback(stats: List<RTCStats>, startedUs: Double): RTCStats? {
+    // A withdrawn sender can continue to advertise active=true. If the binding
+    // fails to scope the report to one microphone, wait for unambiguous data.
+    val sender = stats.singleOrNull {
+        it.type == "outbound-rtp" && it.audio() && it.members["active"] != false
+    } ?: return null
+    val ssrc = sender.n("ssrc")?.toLong() ?: return null
+    if (sender.timestampUs <= startedUs || (sender.n("packetsSent")?.toLong() ?: 0L) <= 0L) return null
+    return stats.filter { report ->
+        report.type == "remote-inbound-rtp" && report.audio() &&
+            report.timestampUs.isFinite() && report.timestampUs > startedUs &&
+            report.n("ssrc")?.toLong() == ssrc &&
+            (report.members["localId"] == null || report.members["localId"] == sender.id) &&
+            (sender.members["remoteId"] == null || sender.members["remoteId"] == report.id)
+    }.maxByOrNull { it.timestampUs }
+}
+
 internal class CatMediaStatistics(
     context: Context, private val mixer: StageAudio? = null, onStereoChanged: () -> Unit = {}
 ) {
@@ -204,15 +226,19 @@ internal class CatMediaStatistics(
     private val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val network = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
-    private suspend fun report(room: Room, upload: Boolean): List<RTCStats> {
-        val result = CompletableDeferred<RTCStatsReport>()
-        if (upload) room.getPublisherRTCStats { result.complete(it) }
-        else room.getSubscriberRTCStats { result.complete(it) }
+    private suspend fun report(room: Room, senderTrack: LocalAudioTrack? = null): List<RTCStats> {
+        val result = CompletableDeferred<RTCStatsReport?>()
+        try {
+            // LiveKit binds LocalAudioTrack.getRTCStats to PeerConnection.getStats(sender).
+            if (senderTrack != null) senderTrack.getRTCStats { result.complete(it) }
+            else room.getSubscriberRTCStats { result.complete(it) }
+        } catch (_: IllegalStateException) {
+            // The publication may have been withdrawn while dispatching.
+            return emptyList()
+        }
         return withTimeoutOrNull(700) { result.await() }?.statsMap?.values?.toList().orEmpty()
     }
 
-    private fun RTCStats.n(k: String) = members[k] as? Number
-    private fun RTCStats.audio() = (members["kind"] ?: members["mediaType"]) == "audio"
     private fun counters(stats: List<RTCStats>, outbound: Boolean): Map<String, RtpWindow.Counter> {
         val type = if (outbound) "outbound-rtp" else "inbound-rtp"
         return stats.filter { it.type == type && it.audio() }.associate {
@@ -223,22 +249,14 @@ internal class CatMediaStatistics(
         }
     }
     private fun ms(value: Number?) = value?.toDouble()?.takeIf { it >= 0 && it < 3600 }?.let { (it * 1000).roundToInt() }
-    private fun senderFeedback(stats: List<RTCStats>): UplinkReport? {
-        val senders = stats.filter { it.type == "outbound-rtp" && it.audio() && it.members["active"] != false }
-        return stats.asSequence().filter { r ->
-            r.type == "remote-inbound-rtp" && r.audio() && senders.any { s ->
-                r.members["localId"] == s.id || s.members["remoteId"] == r.id ||
-                    (s.n("ssrc") != null && s.n("ssrc")?.toLong() == r.n("ssrc")?.toLong())
-            }
-        }.mapNotNull { report ->
-            val loss = report.n("fractionLost")?.toDouble()?.takeIf { it in 0.0..1.0 }?.times(100)
-            val rtt = ms(report.n("roundTripTime"))
-            if (loss == null && rtt == null) null else UplinkReport(
-                report.id + "/" + report.members["ssrc"], report.timestampUs,
-                (report.n("reportsReceived") ?: report.n("roundTripTimeMeasurements"))?.toLong(),
-                loss, rtt
-            )
-        }.maxByOrNull { it.timestampUs }
+    private fun senderFeedback(report: RTCStats): UplinkReport? {
+        val loss = report.n("fractionLost")?.toDouble()?.takeIf { it in 0.0..1.0 }?.times(100)
+        val rtt = ms(report.n("roundTripTime"))
+        return if (loss == null && rtt == null) null else UplinkReport(
+            report.id + "/" + report.members["ssrc"], report.timestampUs,
+            (report.n("reportsReceived") ?: report.n("roundTripTimeMeasurements"))?.toLong(),
+            loss, rtt
+        )
     }
 
     private fun route(type: Int?) = when (type) {
@@ -266,23 +284,27 @@ internal class CatMediaStatistics(
         room: Room, role: CatRole, sending: Boolean, receiving: Boolean, media: Boolean,
         incoming: () -> Map<String, List<PcmMeter.Reading>> = { emptyMap() },
         playback: RemotePlayback = RemotePlayback(),
-        voiceSending: Boolean = sending, currentAec: Boolean? = null
+        voiceSending: Boolean = sending, currentAec: Boolean? = null,
+        microphone: LocalAudioTrack? = null
     ) = coroutineScope {
-        val outbound = async { if (sending) report(room, true) else emptyList() }
-        val inbound = async { if (receiving) report(room, false) else emptyList() }
-        val up = outbound.await()
+        val publication = budget
+        val outbound = async {
+            if (sending && microphone != null && publication != null) report(room, microphone) else emptyList()
+        }
+        val inbound = async { if (receiving) report(room) else emptyList() }
         val down = inbound.await()
+        val up = outbound.await().takeIf { publication === budget }.orEmpty()
         val txRate = tx.sample(counters(up, true)).first
         val (rxRate, loss) = rx.sample(counters(down, false))
-        val feedback = up.filter { it.type == "remote-inbound-rtp" && it.audio() }
+        val feedback = publication?.let { currentSenderFeedback(up, it.startedUs) }
+        val report = feedback?.let { senderFeedback(it) }
+        val state = publication?.observe(report)
         val selected = (up + down).mapNotNull { it.members["selectedCandidatePairId"] }.toSet()
         val rtt = (up + down).filter { it.type == "candidate-pair" && it.id in selected }
             .mapNotNull { ms(it.n("currentRoundTripTime")) }.maxOrNull()
-            ?: feedback.mapNotNull { ms(it.n("roundTripTime")) }.maxOrNull()
+            ?: report?.rttMs?.takeIf { state != null }
         val jitter = down.filter { it.type == "inbound-rtp" && it.audio() }.mapNotNull { ms(it.n("jitter")) }.maxOrNull()
-            ?: feedback.mapNotNull { ms(it.n("jitter")) }.maxOrNull()
-        val report = senderFeedback(up)
-        val state = budget?.observe(report)
+            ?: feedback?.takeIf { state != null }?.let { ms(it.n("jitter")) }
         val concealed = concealment.sample(down.filter { it.type == "inbound-rtp" && it.audio() }.associate {
             it.id + "/" + it.members["ssrc"] to it.n("concealedSamples")?.toLong()
         })

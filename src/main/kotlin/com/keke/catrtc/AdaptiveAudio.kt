@@ -14,7 +14,10 @@ internal val CatAudioProfile.ceilingKbps: Int
     }
 
 /** One controller per publication. Polling the same RTCP report is not new evidence. */
-internal class AudioBudget(private val profile: CatAudioProfile) {
+internal class AudioBudget(
+    private val profile: CatAudioProfile,
+    val startedUs: Double = 0.0
+) {
     private var last: UplinkReport? = null
     private var level = 0
     private var strained = 0
@@ -22,7 +25,7 @@ internal class AudioBudget(private val profile: CatAudioProfile) {
     val kbps get() = profile.ceilingKbps * (4 - level) / 4
 
     fun observe(report: UplinkReport?): String? {
-        if (report == null || !report.timestampUs.isFinite() || report.timestampUs <= 0) return null
+        if (report == null || !report.timestampUs.isFinite() || report.timestampUs <= startedUs) return null
         val loss = report.lossPct?.takeIf { it in 0.0..100.0 }
         val rtt = report.rttMs?.takeIf { it >= 0 }
         if (loss == null && rtt == null) return null

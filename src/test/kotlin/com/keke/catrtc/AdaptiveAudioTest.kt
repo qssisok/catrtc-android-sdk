@@ -1,11 +1,49 @@
 package com.keke.catrtc
 
+import livekit.org.webrtc.RTCStats
 import org.junit.Assert.*
 import org.junit.Test
 
 class AdaptiveAudioTest {
     private fun report(n: Int, loss: Double? = 0.0, rtt: Int? = 5, id: String = "mic", count: Long? = n.toLong()) =
         UplinkReport(id, n * 1_000_000.0, count, loss, rtt)
+
+    @Test fun feedbackRequiresCurrentMicrophoneAndPublication() {
+        fun sender(ssrc: Long, active: Boolean = true, packets: Long = 9) =
+            RTCStats(12_000_000L, "outbound-rtp", "out-$ssrc", mapOf(
+                "kind" to "audio", "active" to active, "ssrc" to ssrc,
+                "packetsSent" to packets, "remoteId" to "remote-$ssrc"))
+        fun receiver(ssrc: Long, time: Long, local: Long = ssrc) =
+            RTCStats(time, "remote-inbound-rtp", "remote-$ssrc", mapOf(
+                "kind" to "audio", "ssrc" to ssrc, "localId" to "out-$local",
+                "fractionLost" to 0.25, "roundTripTime" to 0.75))
+        val start = 10_000_000.0
+        val old = receiver(1, 1_000_000)
+        val fresh = receiver(2, 11_000_000)
+        // Both old and new SSRCs can appear active after leaving and retaking a seat.
+        assertNull(currentSenderFeedback(listOf(sender(1), sender(2), old), start))
+        assertNull(currentSenderFeedback(listOf(sender(2), old), start))
+        assertNull(currentSenderFeedback(listOf(sender(2), receiver(1, 11_000_000)), start))
+        assertNull(currentSenderFeedback(listOf(sender(2), receiver(2, 11_000_000, 1)), start))
+        assertNull(currentSenderFeedback(listOf(sender(2, false), fresh), start))
+        assertNull(currentSenderFeedback(listOf(sender(2, packets = 0), fresh), start))
+        assertSame(fresh, currentSenderFeedback(listOf(sender(2), fresh, old), start))
+        // Resuming music can reuse both sender and SSRC, including the old RTCP object.
+        assertNull(currentSenderFeedback(listOf(sender(1), old), start))
+        assertNull(currentSenderFeedback(listOf(sender(1), receiver(1, 10_000_000)), start))
+    }
+
+    @Test fun priorPublicationCannotChangeOrAgeTheNewBudget() {
+        val b = AudioBudget(CatAudioProfile.MUSIC_STEREO, 10_000_000.0)
+        assertNull(b.observe(report(1, 40.0, 700)))
+        assertNull(b.observe(report(10, 5.0)))
+        assertEquals(128, b.kbps)
+        assertEquals("good", b.observe(report(11, 5.0)))
+        assertEquals("strained", b.observe(report(12, 5.0)))
+        assertEquals("poor", b.observe(report(13, 20.0)))
+        assertNull(b.observe(report(2, 0.0, id = "prior")))
+        assertEquals(64, b.kbps)
+    }
 
     @Test fun profilesStepDownWithoutAlteringChannelCount() {
         for ((profile, caps) in mapOf(
