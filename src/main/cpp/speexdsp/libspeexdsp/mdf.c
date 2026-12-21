@@ -1242,8 +1242,12 @@ EXPORT int speex_echo_ctl(SpeexEchoState *st, int request, void *ptr)
             st->notch_radius = QCONST16(.9, 15);
          else if (st->sampling_rate<24000)
             st->notch_radius = QCONST16(.982, 15);
-         else
+         else if (st->sampling_rate < 48000)
             st->notch_radius = QCONST16(.992, 15);
+         else
+            /* CatRTC: halve the normalized 24 kHz notch bandwidth at 48 kHz.
+               Preserve the cutoff in Hz and reduce phase shift on low voices. */
+            st->notch_radius = QCONST16(.996, 15);
          break;
       case SPEEX_ECHO_GET_SAMPLING_RATE:
          (*(int*)ptr) = st->sampling_rate;

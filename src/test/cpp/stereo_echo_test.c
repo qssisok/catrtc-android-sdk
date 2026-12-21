@@ -1,5 +1,6 @@
-#include <speex/speex_echo.h>
+#include "voice_dsp.h"
 #include <math.h>
+#include <string.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -10,24 +11,24 @@ static double noise(void) {
     return (double)(seed >> 16) / 32768 - 1;
 }
 
-int main(void) {
-    int rate = RATE;
-    SpeexEchoState *aec = speex_echo_state_init_mc(N, 16 * N, 2, 2);
-    if (!aec || speex_echo_ctl(aec, SPEEX_ECHO_SET_SAMPLING_RATE, &rate)) return 1;
+static int test_echo(int late) {
+    CatVoiceDsp *aec = cat_voice_create(1, 0);
+    int left = late ? 8640 : 1920, right = late ? 10176 : 3504;
+    if (!aec) return 1;
     static short ref[RATE][2];
     double input[2] = {0}, residual[2] = {0}, near_power[2] = {0}, talk[2] = {0};
     double near_correlation[2] = {0}, echo_correlation[2] = {0}, echo_power[2] = {0};
     short mic[N][2], clean[N][2], render[N][2];
     double local[N][2], echo[N][2];
     // Independent broadband sources. Reflections from both speakers arrive
-    // after 40 and 73 ms. Add uncorrelated near speech after adaptation.
+    // after 40/73 ms or 180/212 ms. Add independent near speech after adaptation.
     for (int block = 0; block < 1800; ++block) {
         for (int i = 0; i < N; ++i) {
             int n = block * N + i;
             for (int c = 0; c < 2; ++c) {
                 render[i][c] = ref[n % RATE][c] = (short)(9000 * noise());
-                echo[i][c] = .37 * ref[(n + RATE - 1920) % RATE][c] +
-                             .14 * ref[(n + RATE - 3504) % RATE][1 - c];
+                echo[i][c] = .37 * ref[(n + RATE - left) % RATE][c] +
+                             .14 * ref[(n + RATE - right) % RATE][1 - c];
                 double phase = 6.283185307 * n / RATE;
                 local[i][c] = block < 1200 ? 0 :
                     2000 * sin((268 + c * 60) * phase + 11 * sin(phase)) +
@@ -35,7 +36,8 @@ int main(void) {
                 mic[i][c] = (short)(local[i][c] + echo[i][c]);
             }
         }
-        speex_echo_cancellation(aec, &mic[0][0], &render[0][0], &clean[0][0]);
+        memcpy(clean, mic, sizeof(mic));
+        cat_voice_process(aec, &clean[0][0], &render[0][0]);
         for (int i = 0; i < N; ++i) {
             for (int c = 0; c < 2; ++c) {
                 if (block >= 900 && block < 1200) {
@@ -51,7 +53,7 @@ int main(void) {
             }
         }
     }
-    speex_echo_state_destroy(aec);
+    cat_voice_destroy(aec);
     int failures = 0;
     for (int c = 0; c < 2; ++c) {
         double erle = 10 * log10(input[c] / fmax(1.0, residual[c]));
@@ -63,4 +65,50 @@ int main(void) {
         if (!(erle > 15 && fabs(gain) < 3 && corr > .90 && leakage < .08)) ++failures;
     }
     return failures;
+}
+
+// Drive the exact same AEC+NS path as JNI using independently generated
+// near-end harmonics, diffuse noise, and playback arriving 70 ms later.
+static int test_noise(int echo_enabled) {
+    CatVoiceDsp *dsp = cat_voice_create(echo_enabled, 1);
+    if (!dsp) return 1;
+    short history[7][N][2] = {0}, reference[N][2], mic[N][2];
+    double previous[N][2] = {0};
+    double noise_in = 0, noise_out = 0, speech = 0, mixed = 0, dot = 0;
+    for (int b = 0; b < 1500; ++b) {
+        for (int i = 0; i < N; ++i) for (int c = 0; c < 2; ++c) {
+            const double t = 6.283185307179586 * (b*N+i) / RATE;
+            const double near_end = b < 900 ? 0 : (0.8 + 0.2*sin(4*t)) *
+                (2900*sin((205+c*30)*t+22*sin(3*t)) + 2050*sin((785+c*46)*t+17*sin(t)) + 1100*sin(1930*t));
+            const double hiss = 880*noise();
+            const double far = .31*history[b%7][i][c];
+            reference[i][c] = history[b%7][i][c] = echo_enabled ? (short)(noise()*7400) : 0;
+            mic[i][c]=(short)(hiss+near_end+far);
+            if (b >= 650 && b < 900) noise_in += hiss*hiss;
+        }
+        cat_voice_process(dsp, &mic[0][0], &reference[0][0]);
+        // The 50%-overlapped spectral estimator adds exactly one 10 ms block.
+        for (int i = 0; i < N; ++i) for (int c = 0; c < 2; ++c) {
+            double x=mic[i][c], y=previous[i][c];
+            if (b >= 650 && b < 900) noise_out += x*x;
+            if (b >= 950) { speech+=y*y; mixed+=x*x; dot+=x*y; }
+            double t = 6.283185307179586 * (b*N+i) / RATE;
+            previous[i][c] = b < 900 ? 0 : (0.8 + 0.2*sin(4*t)) *
+                (2900*sin((205+c*30)*t+22*sin(3*t)) + 2050*sin((785+c*46)*t+17*sin(t)) + 1100*sin(1930*t));
+        }
+    }
+    cat_voice_destroy(dsp);
+    double reduction=10*log10(noise_in/fmax(1,noise_out));
+    double gain=10*log10(mixed/speech);
+    double corr=dot/sqrt(speech*mixed);
+    printf("AEC %d NS noise reduction %.2f dB, speech gain %.2f dB, speech corr %.4f\n",echo_enabled,reduction,gain,corr);
+    return !(reduction > 6 && fabs(gain)<3 && corr>.90);
+}
+
+int main(void) {
+    int failed=test_echo(0);
+    failed+=test_echo(1);
+    failed+=test_noise(0);
+    failed+=test_noise(1);
+    return failed;
 }

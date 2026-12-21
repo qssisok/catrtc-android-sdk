@@ -25,7 +25,7 @@ jobs:
           log-accepted-android-sdk-licenses: false
       - name: Install native toolchain
         run: sdkmanager --install "cmake;3.22.1" "ndk;27.2.12479018" "platforms;android-34"
-      - name: Verify stereo echo cancellation and double talk
+      - name: Verify noise suppression, late echo cancellation and double talk
         run: sh src/test/cpp/run.sh
       - name: Test and build Maven distribution
         run: |
@@ -174,7 +174,7 @@ jobs:
           fi
           cp "repository/$root/"*.aar .
           sha256sum *.aar *.zip > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" *.aar *.zip SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag "${release_args[@]}" --title "CatRTC Android $GITHUB_REF_NAME" --notes "Android voice rooms with iOS and Windows. Stereo music mixing after microphone echo cancellation, independent monitor and publish levels, vocal mute, voice effects, reverb, route-safe in-ear monitoring and per-peer channel telemetry. See README for Gradle integration and device testing."
+          gh release create "$GITHUB_REF_NAME" *.aar *.zip SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag "${release_args[@]}" --title "CatRTC Android $GITHUB_REF_NAME" --notes "Android voice rooms with iOS and Windows. Adaptive audio bitrate on the active sender, receiver concealment statistics, speech-aware microphone noise suppression, and longer echo cancellation before stereo music mixing. See README for public Gradle integration, metrics and device testing."
           cd repository
           for f in "$root"/*.{aar,pom,jar,module}; do
             curl --fail --retry 2 -u "$GITHUB_ACTOR:$GH_TOKEN" --upload-file "$f" "https://maven.pkg.github.com/$GITHUB_REPOSITORY/$f"

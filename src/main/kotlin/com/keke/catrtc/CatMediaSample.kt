@@ -38,6 +38,18 @@ data class CatMediaSample(
     var echoRecoveryCount: Int = 0
         internal set
 
+    /** Opus encoder cap read back from the active RTP sender. Not wire throughput. */
+    var txTargetKbps: Int? = null
+        internal set
+    /** Hysteretic uplink state from a fresh receiver report only. */
+    var networkState: String? = null
+        internal set
+    var nsEnabled: Boolean? = null
+        internal set
+    /** Aggregate interval delta from subscriber inbound-rtp.concealedSamples. */
+    var concealedSamples: Long? = null
+        internal set
+
     var remoteAudio: List<CatRemoteAudioSample> = emptyList()
         internal set
     /** WebRTC render reference before OS volume and physical output. */
@@ -85,6 +97,10 @@ data class CatMediaSample(
             remoteAudio.take(64).forEach { put(it.toJson()) }
         })
         put("aec_enabled", aecEnabled)
+        put("tx_target_kbps", txTargetKbps)
+        put("network_state", networkState)
+        put("ns_enabled", nsEnabled)
+        put("concealed_samples", concealedSamples)
         put("tx_bitrate_kbps", txKbps)
         put("rx_bitrate_kbps", rxKbps)
         put("tx_loss_pct", txLossPct)
@@ -177,10 +193,12 @@ internal class CatMediaStatistics(
         if (channels !in 1..2 || bytes.isEmpty()) return
         playedChannels = channels
         if (format == android.media.AudioFormat.ENCODING_PCM_16BIT && rate == 48000) {
-            speech.echo?.remote?.offer(bytes, channels)
+            speech.echo?.takeIf { it.echoEnabled }?.remote?.offer(bytes, channels)
         }
     }
     val mic = PcmMeter()
+    var budget: AudioBudget? = null
+    private val concealment = ConcealmentWindow()
     private val tx = RtpWindow()
     private val rx = RtpWindow()
     private val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -205,6 +223,24 @@ internal class CatMediaStatistics(
         }
     }
     private fun ms(value: Number?) = value?.toDouble()?.takeIf { it >= 0 && it < 3600 }?.let { (it * 1000).roundToInt() }
+    private fun senderFeedback(stats: List<RTCStats>): UplinkReport? {
+        val senders = stats.filter { it.type == "outbound-rtp" && it.audio() && it.members["active"] != false }
+        return stats.asSequence().filter { r ->
+            r.type == "remote-inbound-rtp" && r.audio() && senders.any { s ->
+                r.members["localId"] == s.id || s.members["remoteId"] == r.id ||
+                    (s.n("ssrc") != null && s.n("ssrc")?.toLong() == r.n("ssrc")?.toLong())
+            }
+        }.mapNotNull { report ->
+            val loss = report.n("fractionLost")?.toDouble()?.takeIf { it in 0.0..1.0 }?.times(100)
+            val rtt = ms(report.n("roundTripTime"))
+            if (loss == null && rtt == null) null else UplinkReport(
+                report.id + "/" + report.members["ssrc"], report.timestampUs,
+                (report.n("reportsReceived") ?: report.n("roundTripTimeMeasurements"))?.toLong(),
+                loss, rtt
+            )
+        }.maxByOrNull { it.timestampUs }
+    }
+
     private fun route(type: Int?) = when (type) {
         AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "speaker"
         AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "earpiece"
@@ -245,7 +281,11 @@ internal class CatMediaStatistics(
             ?: feedback.mapNotNull { ms(it.n("roundTripTime")) }.maxOrNull()
         val jitter = down.filter { it.type == "inbound-rtp" && it.audio() }.mapNotNull { ms(it.n("jitter")) }.maxOrNull()
             ?: feedback.mapNotNull { ms(it.n("jitter")) }.maxOrNull()
-        val txLoss = feedback.mapNotNull { it.n("fractionLost")?.toDouble() }.filter { it in 0.0..1.0 }.maxOrNull()
+        val report = senderFeedback(up)
+        val state = budget?.observe(report)
+        val concealed = concealment.sample(down.filter { it.type == "inbound-rtp" && it.audio() }.associate {
+            it.id + "/" + it.members["ssrc"] to it.n("concealedSamples")?.toLong()
+        })
         val recorded = mic.take()
         val cap = speech.raw.take().takeIf { it.frames > 0 } ?: recorded
         val sent = speech.take()
@@ -266,9 +306,11 @@ internal class CatMediaStatistics(
         val input = if (sending) runCatching {
             audio.activeRecordingConfigurations.singleOrNull()?.audioDevice?.type
         }.getOrNull() else null
-        CatMediaSample(role, !voiceSending, (if (media) sent.level else cap.level).takeIf { voiceSending }, txRate, rxRate, txLoss?.times(100),
+        CatMediaSample(role, !voiceSending, (if (media) sent.level else cap.level).takeIf { voiceSending }, txRate, rxRate, report?.lossPct?.takeIf { state != null },
             loss, rtt, jitter, mode, route(input), route(device?.type), cap.rate ?: decoded.rate,
             connection(), decoded.frames, decoded.level).also {
+            it.networkState = state
+            it.concealedSamples = concealed
             it.remoteAudio = java.util.Collections.unmodifiableList(playback.snapshot(streams))
             it.playbackInterrupted = playback.interrupted
             it.renderFrames = rendered.frames
@@ -278,9 +320,13 @@ internal class CatMediaStatistics(
             it.playoutChannels = playedChannels
             playedChannels = null
             it.channelFallback = channelFallback(requested, initialFallback, it.music?.txChannels, cap.channels)
-            it.echoProcessedFrames = speech.echo?.takeFrames() ?: 0
-            if (sending && media) it.aecEnabled = if (speech.echo == null) currentAec ?: sent.echo
-                else it.echoProcessedFrames > 0
+            val filter = speech.echo
+            val processedFrames = filter?.takeFrames() ?: 0
+            if (filter?.echoEnabled == true) it.echoProcessedFrames = processedFrames
+            if (sending && media) {
+                it.aecEnabled = if (filter == null) currentAec ?: sent.echo else it.echoProcessedFrames > 0
+                if (filter != null) it.nsEnabled = voiceSending && filter.nsEnabled && processedFrames > 0
+            }
             if (voiceSending) {
                 it.captureLevel = cap.level
                 it.echoRecoveryCount = sent.correctedFrames

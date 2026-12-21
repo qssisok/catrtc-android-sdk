@@ -1,6 +1,6 @@
 # CatRTC Android SDK
 
-**1.2.0 · Android 8.0+ · arm64-v8a / armeabi-v7a · JDK 17**
+**1.3.0 · Android 8.0+ · arm64-v8a / armeabi-v7a · JDK 17**
 
 用两个不同的 UID 加入同一语聊房，即可在 Android、iOS 和 Windows 之间收发语音。上麦后由用户控制麦克风，下麦后继续收听。网关与 SFU 由接入方部署。
 
@@ -31,11 +31,11 @@ android {
 }
 
 dependencies {
-    implementation("com.keke.catrtc:catrtc-android-sdk:1.2.0")
+    implementation("com.keke.catrtc:catrtc-android-sdk:1.3.0")
 }
 ~~~
 
-需要本地源时，从 [Android 发行页](https://github.com/qssisok/catrtc-android-sdk/releases/tag/v1.2.0) 下载 `catrtc-maven.zip`，按 SHA256SUMS 校验并解压至项目根目录的 catrtc-maven 文件夹。将第一个仓库的 URL 表达式替换为 `uri(rootDir.resolve("catrtc-maven"))`。第三方依赖仍从 Google Maven、Maven Central 和上述 JitPack 源获取。
+需要本地源时，从 [Android 发行页](https://github.com/qssisok/catrtc-android-sdk/releases/tag/v1.3.0) 下载 `catrtc-maven.zip`，按 SHA256SUMS 校验并解压至项目根目录的 catrtc-maven 文件夹。将第一个仓库的 URL 表达式替换为 `uri(rootDir.resolve("catrtc-maven"))`。第三方依赖仍从 Google Maven、Maven Central 和上述 JitPack 源获取。
 
 ## 语聊房接入
 
@@ -50,6 +50,14 @@ dependencies {
 import android.content.Context
 import com.keke.catrtc.*
 import com.keke.catrtc.network.CatGatewayClient
+
+fun describeNetwork(s: CatMediaSample): String = listOfNotNull(
+    s.networkState,
+    s.txTargetKbps?.let { "发送上限 ${it} kbps" },
+    s.txKbps?.let { "发送实测 ${it.toInt()} kbps" },
+    s.concealedSamples?.let { "补偿 ${it} 个样本" },
+    s.nsEnabled?.let { if (it) "人声降噪已开" else "人声降噪已关" }
+).joinToString(" · ")
 
 class RoomAudio(
     context: Context,
@@ -98,7 +106,24 @@ class RoomAudio(
 }
 ~~~
 
-## 1.2.0 娱乐音频
+## 1.3.0 弱网和语音处理
+
+从 1.2.0 升级时，只需更新依赖并重新编译。原有入房、授权、麦位和音乐控制调用保持不变。在 `onMediaSample` 回调里读取新字段，例如用示例的 `describeNetwork(sample)` 展示本期可用数据。旧网关和旧看板需同步升级才能展示全部新增指标。
+
+| CatMediaSample | 水晶球 | 说明 |
+| --- | --- | --- |
+| `txTargetKbps` | `tx_target_kbps` | 当前音频 RTP 发送器实际回读的编码上限。与包含冗余、编码波动和拥塞控制影响的实测 `txKbps` 分开显示。 |
+| `networkState` | `network_state` | 根据对端返回的上行 RTCP 报告选择的档位。重复报告和无有效反馈的周期留空。 |
+| `nsEnabled` | `ns_enabled` | 当前人声降噪是否工作。仅发伴奏时为 false，未发布时留空。 |
+| `concealedSamples` | `concealed_samples` | 所有活动接收音轨本周期由解码端补偿的样本数增量。首次观测、订阅集合变化、计数器重置或缺失时留空。数值 0 表示本周期实测没有补偿。 |
+
+**弱网恢复**　SDK 在同一条发送轨上修改编码预算，保留媒体音路由、声道选择和麦位状态。音乐档的 `good / strained / poor` 分别对应 128 / 96 / 64 kbps，语音档为 48 / 36 / 24，声卡档为 192 / 144 / 96。单次上行丢包率达到 10% 或往返时延达到 500 ms 时进入 poor。连续两份报告达到 3% 或 250 ms 时从 good 转为 strained。连续六份健康报告上调一级。测量缺失时保留当前预算。发送器只有在参数回读成功后才报告上限。读取或修改失败时保留现有发送轨。
+
+SDK 保留 Opus 带内纠错协商和 WebRTC 丢包补偿，并申请音频 RED。冗余能力取决于会话加密、协商结果及媒体节点支持。排查时应结合上行反馈、接收丢包、实测流量与补偿样本判断，不能从码率差推测恢复了多少包。适配层使用 LiveKit Android 2.32.0 的 JVM 音频发送器接口。强制覆盖 LiveKit 或 WebRTC 版本前，需重新验证动态调整、回读和断网重连。
+
+**人声处理**　音乐档双声道采集时，SDK 先用本地和远端播放参考消除回声，再用 SpeexDSP 的频谱估计、噪声底和说话概率处理人声。降噪增加一个 10 ms 处理块的延时。持续近讲时保留更多经回声处理的人声，之后再混入独立左右伴奏。按网关 `device3APolicy` 执行，`aiNsLevel = 0` 关闭降噪。语音和兼容单声道路径沿用 WebRTC 的人声处理，声卡直通绕过 3A。实际外放听感请用目标真机复核。
+
+## 娱乐音频
 
 从 1.1.0 升级时，请同步更新依赖并重新编译宿主和使用会话配置、远端采样的模块。优先使用网关返回的完整会话配置，自建配置时保留 `stereoSupported`。房间音乐控制和入房使用同一个 `CatRtcEngineImpl` 实例。音乐混音仅供 `joinRoomAudio` 房间使用。
 
@@ -160,7 +185,7 @@ class MusicControls(private val rtc: CatRtcEngineImpl) {
 
 ## 状态、错误和监控
 
-角色回调成功表示本地接受了角色变更。真正发布后，onMediaSample 中的 muted 为 false。对端用 decodedFrames 和 decodedLevel 检查是否有声。每秒采样，txKbps 和 rxKbps 为 RTP 差分码率。空值表示暂时没有可用测量。传入 gatewayClient 后自动上报水晶球，按房间和 UID 对照上下行。监控不上传语音内容。
+角色回调成功表示本地接受了角色变更。发送人声时，onMediaSample 中的 muted 为 false。闭人声后仍可能发布伴奏，请同时检查 music?.bgmPublishing。对端用 decodedFrames 和 decodedLevel 检查是否有声。每秒采样，txKbps 和 rxKbps 为 RTP 差分码率。空值表示暂时没有可用测量。传入 gatewayClient 后自动上报水晶球，按房间和 UID 对照上下行。监控不上传语音内容。
 
 | 回调或错误码 | 接入动作 |
 | --- | --- |

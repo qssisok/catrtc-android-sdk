@@ -16,12 +16,15 @@ target_link_libraries(catrtc_oboe
     ${log-lib}
 )
 
-# SpeexDSP 1.2.1, BSD. Only the echo filter, float FFT and required headers
+# SpeexDSP 1.2.1, BSD. Echo filter, spectral preprocessor and float FFT
 # from https://downloads.xiph.org/releases/speex/speexdsp-1.2.1.tar.gz
 # SHA256 8c777343e4a6399569c72abc38a95b24db56882c83dbdb6c6424a5f4aeb54d3d
 # speexdsp_config_types.h uses the Android NDK's stdint types.
 add_library(catrtc_echo SHARED
     stereo_echo.cpp
+    voice_dsp.c
+    speexdsp/libspeexdsp/preprocess.c
+    speexdsp/libspeexdsp/filterbank.c
     speexdsp/libspeexdsp/mdf.c
     speexdsp/libspeexdsp/fftwrap.c
     speexdsp/libspeexdsp/smallft.c

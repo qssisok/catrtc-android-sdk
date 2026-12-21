@@ -44,12 +44,13 @@ internal class RenderQueue {
 }
 
 /** Microphone-only echo processing, before the stereo music bus. */
-internal class StereoEcho private constructor() : AutoCloseable {
-    private external fun createFilter(): Long
+internal class StereoEcho private constructor(val echoEnabled: Boolean, noiseLevel: Int) : AutoCloseable {
+    val nsEnabled = noiseLevel > 0
+    private external fun createFilter(echo: Boolean, noiseLevel: Int): Long
     private external fun destroyFilter(handle: Long)
     private external fun cancelEcho(handle: Long, microphone: ShortArray, reference: ShortArray)
 
-    private var handle = createFilter()
+    private var handle = createFilter(echoEnabled, noiseLevel)
     val remote = RenderQueue()
     val local = RenderQueue()
     private val microphone = ShortArray(960)
@@ -92,9 +93,9 @@ internal class StereoEcho private constructor() : AutoCloseable {
     }
 
     companion object {
-        fun create(): StereoEcho? = try {
+        fun create(echo: Boolean, noiseLevel: Int): StereoEcho? = try {
             System.loadLibrary("catrtc_echo")
-            StereoEcho().takeIf { it.handle != 0L }
+            StereoEcho(echo, noiseLevel).takeIf { it.handle != 0L }
         } catch (_: UnsatisfiedLinkError) {
             null // Negotiate mono and keep WebRTC AEC on devices without the native DSP.
         }

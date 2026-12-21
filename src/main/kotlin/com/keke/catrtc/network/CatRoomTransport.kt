@@ -89,12 +89,16 @@ internal class CatRoomTransport(
             val requested = stereoMusicInput(media, cfg.audioProfile, stereoPreferred)
             meters.requested = if (requested) 2 else 1
             stereoInput = requested && cfg.stereoSupported
+            val policy = cfg.device3APolicy
             if (stereoInput && cfg.audioProfile != CatAudioProfile.STUDIO_DIRECT &&
-                cfg.device3APolicy.aecMode != "off") {
-                val echo = if (cfg.device3APolicy.aecMode == "auto") StereoEcho.create() else null
-                if (echo != null) {
-                    meters.speech.echo = echo
-                    output.onPlayback = echo.local::offer
+                (policy.aecMode != "off" || policy.aiNsLevel > 0)) {
+                val filter = when (policy.aecMode) {
+                    "auto", "off" -> StereoEcho.create(policy.aecMode == "auto", policy.aiNsLevel)
+                    else -> null
+                }
+                if (filter != null) {
+                    meters.speech.echo = filter
+                    if (filter.echoEnabled) output.onPlayback = filter.local::offer
                 } else stereoInput = false
             }
             meters.initialFallback = when {
@@ -108,7 +112,7 @@ internal class CatRoomTransport(
             meters.speech.echo?.close()
             meters.speech.echo = null
         }
-        fun hasEcho() = meters.speech.echo != null || mic?.options?.echoCancellation == true
+        fun hasEcho() = meters.speech.echo?.echoEnabled == true || mic?.options?.echoCancellation == true
         val job = SupervisorJob()
         val scope = CoroutineScope(job + Dispatchers.Main.immediate)
         val micLock = Mutex()
@@ -137,7 +141,7 @@ internal class CatRoomTransport(
             val track = mic ?: return false
             if (!media || config.audioProfile == CatAudioProfile.STUDIO_DIRECT) return true
             val mixing = !stopping && meters.speech.stereoInput && output.mixer.wantsPublish()
-            val ns = !mixing && config.device3APolicy.aiNsLevel > 0
+            val ns = meters.speech.echo == null && !mixing && config.device3APolicy.aiNsLevel > 0
             val echo = meters.speech.echo == null && config.device3APolicy.aecMode != "off"
             val next = track.options.copy(noiseSuppression = ns, echoCancellation = echo)
             if (track.options != next) {
@@ -182,6 +186,7 @@ internal class CatRoomTransport(
             mic?.removeSink(meters.speech.input)
             mic?.removeSink(meters.mic.sink)
             mic = null
+            meters.budget = null
             meters.mic.take()
         }
         fun allowed(permission: ParticipantPermission? = room?.localParticipant?.permissions): Boolean {
@@ -269,11 +274,11 @@ internal class CatRoomTransport(
         val voice = cfg.audioProfile == CatAudioProfile.VOICE_CHAT
         val capture = LocalAudioTrackOptions(
             echoCancellation = !direct && speech.echo == null && cfg.device3APolicy.aecMode != "off",
-            noiseSuppression = !direct && cfg.device3APolicy.aiNsLevel > 0,
+            noiseSuppression = !direct && speech.echo == null && cfg.device3APolicy.aiNsLevel > 0,
             autoGainControl = voice, highPassFilter = voice, typingNoiseDetection = false
         )
         val publish = AudioTrackPublishDefaults(
-            audioBitrate = if (voice) 48000 else if (direct) 192000 else 128000,
+            audioBitrate = cfg.audioProfile.ceilingKbps * 1000,
             dtx = voice, red = true
         )
         val audio = if (media) AudioOptions(
@@ -750,6 +755,8 @@ internal class CatRoomTransport(
                         if (s.mic !== mic) {
                             s.detachMic()
                             s.mic = mic
+                            s.meters.budget = AudioBudget(s.config.audioProfile)
+                            AudioSenderBudget.apply(mic, s.config.audioProfile.ceilingKbps)
                             if (s.media) mic.setAudioBufferCallback(s.meters.speech.capture)
                             if (s.media && mic.options.echoCancellation) mic.addSink(s.meters.speech.input)
                             mic.addSink(s.meters.mic.sink)
@@ -842,6 +849,12 @@ internal class CatRoomTransport(
                 s.sending() && !s.voiceMuted, s.mic?.options?.echoCancellation)
             if (current === s && s.room === room && ticket == s.intent && snap.role == s.role &&
                 snap.muted == (!s.sending() || s.voiceMuted)) {
+                val mic = s.mic
+                val budget = s.meters.budget
+                if (mic != null && budget != null && s.sending() && s.allowed()) {
+                    snap.txTargetKbps = AudioSenderBudget.apply(mic, budget.kbps)
+                    if (snap.nsEnabled == null) snap.nsEnabled = !s.voiceMuted && mic.options.noiseSuppression
+                }
                 enqueue(s.config, "stats", snap)
                 onSample(snap)
                 for (remote in snap.remoteAudio) {
