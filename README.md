@@ -1,6 +1,6 @@
 # CatRTC Android SDK
 
-**1.5.0 · Android 8.0+ · arm64-v8a / armeabi-v7a · JDK 17**
+**1.6.0 · Android 8.0+ · arm64-v8a / armeabi-v7a · JDK 17**
 
 用两个不同的 UID 加入同一语聊房，即可在 Android、iOS 和 Windows 之间收发语音。上麦后由用户控制麦克风，下麦后继续收听。网关与 SFU 由接入方部署。
 
@@ -31,11 +31,11 @@ android {
 }
 
 dependencies {
-    implementation("com.keke.catrtc:catrtc-android-sdk:1.5.0")
+    implementation("com.keke.catrtc:catrtc-android-sdk:1.6.0")
 }
 ~~~
 
-需要本地源时，从 [Android 发行页](https://github.com/qssisok/catrtc-android-sdk/releases/tag/v1.5.0) 下载 `catrtc-maven.zip`，按 SHA256SUMS 校验并解压至项目根目录的 catrtc-maven 文件夹。将第一个仓库的 URL 表达式替换为 `uri(rootDir.resolve("catrtc-maven"))`。第三方依赖仍从 Google Maven、Maven Central 和上述 JitPack 源获取。
+需要本地源时，从 [Android 发行页](https://github.com/qssisok/catrtc-android-sdk/releases/tag/v1.6.0) 下载 `catrtc-maven.zip`，按 SHA256SUMS 校验并解压至项目根目录的 catrtc-maven 文件夹。将第一个仓库的 URL 表达式替换为 `uri(rootDir.resolve("catrtc-maven"))`。第三方依赖仍从 Google Maven、Maven Central 和上述 JitPack 源获取。
 
 ## 语聊房接入
 
@@ -60,6 +60,10 @@ fun describeNetwork(s: CatMediaSample): String = listOfNotNull(
     s.firstAudioMs?.let { "首次远端音频 ${it} ms" },
     s.reconnectCount?.let { "已重连 ${it} 次" },
     s.emittedSamples?.let { "发出 ${it} 个接收样本" },
+    s.audioHealth,
+    s.captureGapMs?.let { "采集间隔 ${it} ms" },
+    s.playoutGapMs?.let { "播放前间隔 ${it} ms" },
+    s.schedulerGapMs?.let { "调度迟到 ${it} ms" },
     s.networkState,
     s.txTargetKbps?.let { "发送上限 ${it} kbps" },
     s.txKbps?.let { "发送实测 ${it.toInt()} kbps" },
@@ -119,6 +123,22 @@ class RoomAudio(
 }
 ~~~
 
+## 1.6.0 采集与播放连续性
+
+接入 `joinRoomAudio` 后自动监测。已有 1.5.0 项目更新依赖并重新编译即可。为开启自动恢复，把可持续签发当前身份、房间和麦权的 `CatGatewayClient` 传给引擎。通过 `onMediaSample` 读取下表字段，升级网关后可按 `callId` 和 `sampleSeq` 对照水晶球。
+
+| CatMediaSample | 水晶球 | 说明 |
+| --- | --- | --- |
+| `captureGapMs` | `capture_gap_ms` | 有授权且已打开麦克风时，本地音轨 PCM 回调的最大间隔（毫秒），包括最近一帧至采样时的等待。 |
+| `playoutGapMs` | `playout_gap_ms` | 有可听的远端订阅时，播放前 PCM 回调的最大间隔（毫秒）。不能证明设备扬声器实际出声。 |
+| `schedulerGapMs` | `scheduler_gap_ms` | 工作线程与主线程每 100 ms 一次心跳，本周期超出预定间隔的最大毫秒数。 |
+| `captureRestarts`、`playoutRestarts` | `capture_restarts`、`playout_restarts` | 因该方向停顿重建并已确认新回调的累计次数。新通话归零，普通重连不计。 |
+| `audioHealth` | `audio_health` | `healthy`、`scheduler_late`、`capture_stalled`、`playout_stalled`、`recovering`。表示本周期观察到的事件，结合相邻窗口和恢复计数判断当前状态。 |
+
+音频电平为零的有效帧仍算进度。闭麦、仅伴奏、失去麦权时不监测人声采集。静音全部远端、没有可听订阅时不监测播放。音频焦点中断和连接中断时暂停两项监测。无适用数据的间隔留空。
+
+当调度迟到至少 250 ms，SDK 先等待 1 秒稳定期。正常调度下，回调停顿至少 750 ms（启动首帧允许 2.5 秒）会触发网关重新取票，同一次通话最多每 15 秒尝试一次。签票期间如果帧已恢复、权限或用户操作发生变化，SDK 会重新判断。持续故障时，SDK 用新票重建房间和音频设备，双向音频会短暂中断，沿用原通话 ID。恢复发布前重新核对麦权、系统录音权限、静音选择和回声处理状态。网关不可用时保留现有连接并继续监测。宿主无需针对单条告警重复入房。
+
 ## 1.5.0 通话质量与跨节点恢复
 
 从 1.4.0 升级时，更新依赖并重新编译宿主和所有调用取票方法、会话配置构造或 `copy` 的模块。旧网关可继续接入，展示新增指标、跨地域分配和主动迁移需同步升级服务端。
@@ -151,7 +171,7 @@ class RoomAudio(
 | `rxNackCount` | `rx_nack_count` | 接收端本周期发送的 NACK 报告次数。一份报告可请求多个包，不能据此计算恢复包数。 |
 | `neuralNsEnabled` | `neural_ns_enabled` | 本周期发声时至少有一帧麦克风数据实际执行神经推理。静音、静音帧旁路、模型不可用或只用传统算法时为 false，无采集时可为空。 |
 | `txTargetKbps` | `tx_target_kbps` | 当前音频 RTP 发送器实际回读的编码上限。与包含冗余、编码波动和拥塞控制影响的实测 `txKbps` 分开显示。 |
-| `networkState` | `network_state` | 根据对端返回的上行 RTCP 报告选择的档位。重复报告和无有效反馈的周期留空。 |
+| `networkState` | `network_state` | 根据新鲜上行 RTCP 或持续重传压力选择的档位。没有可用证据的周期留空。 |
 | `nsEnabled` | `ns_enabled` | 当前人声降噪是否工作。仅发伴奏时为 false，未发布时留空。 |
 | `concealedSamples` | `concealed_samples` | 所有活动接收音轨本周期由解码端补偿的样本数增量。首次观测、订阅集合变化、计数器重置或缺失时留空。数值 0 表示本周期实测没有补偿。 |
 
@@ -159,7 +179,9 @@ class RoomAudio(
 
 接收者核对两种缓冲值、NACK 和补偿样本数，发送者核对当前轨道的重传和总码率。同房其他人的下行重传由媒体节点负责。SDK 不把对端的 NACK 当成本机上行重传。媒体节点上的重传限流需要对应服务端支持。缺测保留空值，实测增量为零才显示 0。
 
-**弱网恢复**　SDK 在同一条发送轨上修改编码预算，保留媒体音路由、声道选择和麦位状态。音乐档的 `good / strained / poor` 分别对应 128 / 96 / 64 kbps，语音档为 48 / 36 / 24，声卡档为 192 / 144 / 96。单次上行丢包率达到 10% 或往返时延达到 500 ms 时进入 poor。连续两份报告达到 3% 或 250 ms 时从 good 转为 strained。连续六份健康报告上调一级。测量缺失时保留当前预算。重上麦或恢复发布后，SDK 只使用当前发送器、本次发布开始后的反馈。在第一份有效报告到达前，`networkState` 与 `txLossPct` 留空。发送器只有在参数回读成功后才报告上限。读取或修改失败时保留现有发送轨。
+**弱网恢复**　SDK 在同一条发送轨上修改编码预算，保留媒体音路由、声道选择和麦位状态。音乐档的 `good / strained / poor` 分别对应 128 / 96 / 64 kbps，语音档为 48 / 36 / 24，声卡档为 192 / 144 / 96。单次上行丢包率达到 10% 或往返时延达到 500 ms 时进入 poor。连续两份报告达到 3% 或 250 ms 时从 good 转为 strained。连续六份健康报告上调一级。重上麦或恢复发布后，SDK 只使用当前发送器、本次发布开始后的反馈。在第一份有效报告到达前，`txLossPct` 留空。发送器只有在参数回读成功后才报告上限。读取或修改失败时保留现有发送轨。
+
+1.6.0 还独立监测上行重传。当前音轨实测发送总码率至少为 16 kbps 时，重传码率占比连续两个窗口达到 18% 时至少进入 strained，连续两个窗口达到 25% 时进入 poor。重传计数可独立触发降档。因重传触发保护后，占比仍达 8% 时暂停升档。低于 8% 后仍需六份新鲜、健康的 RTCP 报告才能回升一级。无有效重传测量时沿用 RTCP 规则，重复的 RTCP 报告不计数。
 
 加密房关闭上行 RED 封装以减少冗余流量。未加密房保留原有 RED 请求。两种场景都保留 Opus 带内纠错协商和 WebRTC 丢包补偿。NACK 重传取决于接收端与媒体节点的实际协商。排查时应同时核对接收端的 NACK、丢包、FEC 和补偿计数。上行目标与实测码率之差无法说明重传是否成功。适配层使用 LiveKit Android 2.32.0 的 JVM 音频发送器接口。强制覆盖 LiveKit 或 WebRTC 版本前，需重新验证动态调整、回读和断网重连。
 

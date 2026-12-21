@@ -31,6 +31,14 @@ data class CatMediaSample(
     val decodedFrames: Long, val decodedLevel: Int?
 ) {
     internal var callProgress: CallProgress? = null
+    internal var continuity: AudioContinuity.Sample? = null
+    val captureGapMs: Long? get() = continuity?.captureGapMs
+    /** ADM render PCM before operating-system volume, not proof of audible output. */
+    val playoutGapMs: Long? get() = continuity?.playoutGapMs
+    val schedulerGapMs: Long? get() = continuity?.schedulerGapMs
+    val captureRestarts: Long? get() = continuity?.captureRestarts
+    val playoutRestarts: Long? get() = continuity?.playoutRestarts
+    val audioHealth: String? get() = continuity?.health
     val carrier: String? get() = callProgress?.carrier
     val callId: String? get() = callProgress?.callId
     val sampleSeq: Long? get() = callProgress?.sequence
@@ -53,7 +61,7 @@ data class CatMediaSample(
     /** Opus encoder cap read back from the active RTP sender. Not wire throughput. */
     var txTargetKbps: Int? = null
         internal set
-    /** Hysteretic uplink state from a fresh receiver report only. */
+    /** Uplink state from fresh RTCP feedback or measured retransmission pressure. */
     var networkState: String? = null
         internal set
     var nsEnabled: Boolean? = null
@@ -102,6 +110,12 @@ data class CatMediaSample(
 
     internal fun toJson() = JSONObject().apply {
         callProgress?.write(this)
+        put("capture_gap_ms", captureGapMs)
+        put("playout_gap_ms", playoutGapMs)
+        put("scheduler_gap_ms", schedulerGapMs)
+        put("capture_restarts", captureRestarts)
+        put("playout_restarts", playoutRestarts)
+        put("audio_health", audioHealth)
         put("emitted_samples", emittedSamples)
         music?.let { m ->
             put("bgm_state", m.bgmState)
@@ -239,7 +253,8 @@ internal fun currentSenderFeedback(stats: List<RTCStats>, startedUs: Double): RT
 }
 
 internal class CatMediaStatistics(
-    context: Context, private val mixer: StageAudio? = null, onStereoChanged: () -> Unit = {}
+    context: Context, private val mixer: StageAudio? = null,
+    private val frame: (AudioContinuity.Side) -> Unit = {}, onStereoChanged: () -> Unit = {}
 ) {
     val speech = RoomSpeechMonitor(mixer, onStereoChanged)
     var requested: Int? = null
@@ -247,12 +262,13 @@ internal class CatMediaStatistics(
     @Volatile private var playedChannels: Int? = null
     fun playback(format: Int, rate: Int, channels: Int, bytes: ByteArray) {
         if (channels !in 1..2 || bytes.isEmpty()) return
+        frame(AudioContinuity.Side.PLAYOUT)
         playedChannels = channels
         if (format == android.media.AudioFormat.ENCODING_PCM_16BIT && rate == 48000) {
             speech.echo?.takeIf { it.echoEnabled }?.remote?.offer(bytes, channels)
         }
     }
-    val mic = PcmMeter()
+    val mic = PcmMeter { frame(AudioContinuity.Side.CAPTURE) }
     var budget: AudioBudget? = null
     private val concealment = ConcealmentWindow()
     private val emitted = ConcealmentWindow()
@@ -335,13 +351,19 @@ internal class CatMediaStatistics(
         val (rxRate, loss) = rx.sample(counters(down, false))
         val feedback = publication?.let { currentSenderFeedback(up, it.startedUs) }
         val report = feedback?.let { senderFeedback(it) }
-        val state = publication?.observe(report)
+        val sender = up.singleOrNull { it.type == "outbound-rtp" && it.audio() && it.members["active"] != false }
+        val retransmit = publication?.retransmissions?.sample(
+            sender?.n("ssrc")?.let { sender.id + "/" + it }, sender?.timestampUs,
+            sender?.n("retransmittedBytesSent")?.toLong()
+        )
+        val state = publication?.observe(report, txRate, retransmit)
+        val fresh = publication?.freshFeedback == true
         val selected = (up + down).mapNotNull { it.members["selectedCandidatePairId"] }.toSet()
         val rtt = (up + down).filter { it.type == "candidate-pair" && it.id in selected }
             .mapNotNull { ms(it.n("currentRoundTripTime")) }.maxOrNull()
-            ?: report?.rttMs?.takeIf { state != null }
+            ?: report?.rttMs?.takeIf { fresh }
         val jitter = down.filter { it.type == "inbound-rtp" && it.audio() }.mapNotNull { ms(it.n("jitter")) }.maxOrNull()
-            ?: feedback?.takeIf { state != null }?.let { ms(it.n("jitter")) }
+            ?: feedback?.takeIf { fresh }?.let { ms(it.n("jitter")) }
         val receivers = down.filter { it.type == "inbound-rtp" && it.audio() }
         fun counts(name: String) = receivers.associate { it.id + "/" + it.members["ssrc"] to it.n(name)?.toLong() }
         val concealed = concealment.sample(counts("concealedSamples"))
@@ -352,11 +374,6 @@ internal class CatMediaStatistics(
                 it.n("jitterBufferTargetDelay")?.toDouble(), it.n("nackCount")?.toLong()
             )
         })
-        val sender = up.singleOrNull { it.type == "outbound-rtp" && it.audio() && it.members["active"] != false }
-        val retransmit = publication?.retransmissions?.sample(
-            sender?.n("ssrc")?.let { sender.id + "/" + it }, sender?.timestampUs,
-            sender?.n("retransmittedBytesSent")?.toLong()
-        )
         val recorded = mic.take()
         val cap = speech.raw.take().takeIf { it.frames > 0 } ?: recorded
         val sent = speech.take()
@@ -381,7 +398,7 @@ internal class CatMediaStatistics(
         val routeIdentity = recorder?.id to device?.id
         if (sending && lastRoute != null && lastRoute != routeIdentity) speech.resetPath()
         lastRoute = routeIdentity.takeIf { sending }
-        CatMediaSample(role, !voiceSending, (if (media) sent.level else cap.level).takeIf { voiceSending }, txRate, rxRate, report?.lossPct?.takeIf { state != null },
+        CatMediaSample(role, !voiceSending, (if (media) sent.level else cap.level).takeIf { voiceSending }, txRate, rxRate, report?.lossPct?.takeIf { fresh },
             loss, rtt, jitter, mode, route(input), route(device?.type), cap.rate ?: decoded.rate,
             connection(), decoded.frames, decoded.level).also {
             it.networkState = state

@@ -83,6 +83,7 @@ internal class CatRoomTransport(
 
     private inner class Session(var config: CatRtcSessionConfig, val media: Boolean) {
         val quality = CallQuality()
+        val continuity = AudioContinuity(SystemClock::elapsedRealtime)
         var migration: Job? = null
         private val stereoPreferred = musicStereoEnabled
         var stereoInput = false
@@ -128,7 +129,7 @@ internal class CatRoomTransport(
         val micLock = Mutex()
         val peers = mutableSetOf<String>()
         val output = StageOutput(context) { main.launch(Dispatchers.Main) { syncMusic(this@Session) } }
-        fun newMeters() = CatMediaStatistics(context, output.mixer.takeIf { media }) {
+        fun newMeters() = CatMediaStatistics(context, output.mixer.takeIf { media }, continuity.source()) {
             scope.launch(Dispatchers.Main) { configureSuppression() }
         }
         var meters = newMeters()
@@ -366,6 +367,7 @@ internal class CatRoomTransport(
                 session.ready = true
                 session.schedule()
                 observe(session, room)
+                if (media) monitorAudio(session)
                 if (gateway != null && media) session.scope.launch {
                     while (isActive) {
                         delay(10_000)
@@ -415,6 +417,42 @@ internal class CatRoomTransport(
         s.measuring = s.scope.launch { stats(s, room) }
     }
 
+    private fun expected(s: Session, room: Room, side: AudioContinuity.Side): Boolean {
+        if (current !== s || !s.ready || s.recovering || s.room !== room ||
+            room.state != Room.State.CONNECTED || s.playback.interrupted) return false
+        return when (side) {
+            AudioContinuity.Side.CAPTURE ->
+                !s.masterMuted && !s.voiceMuted && s.mic != null && s.sending() &&
+                    RoomRecovery.resumeMic(s.role, s.wantsMic, s.allowed()) &&
+                    context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            AudioContinuity.Side.PLAYOUT -> room.remoteParticipants.values.any { peer ->
+                val uid = peer.identity?.value ?: return@any false
+                s.playback.gain(uid) > 0 && peer.trackPublications.values.any {
+                    it.track is RemoteAudioTrack && it.subscribed && !it.muted
+                }
+            }
+        }
+    }
+
+    /** One worker heartbeat per call, independent of stats, HTTP and WebRTC executors. */
+    private fun monitorAudio(s: Session) {
+        s.continuity.start()
+        s.scope.launch(Dispatchers.Default) {
+            while (isActive) {
+                delay(AudioContinuity.PERIOD_MS)
+                withContext(Dispatchers.Main) {
+                    val room = s.room
+                    val side = s.continuity.tick(
+                        room != null && expected(s, room, AudioContinuity.Side.CAPTURE),
+                        room != null && expected(s, room, AudioContinuity.Side.PLAYOUT)
+                    ) ?: return@withContext
+                    // Never replay an old room token or bypass authorization to restart the ADM.
+                    if (gateway != null && room != null) requestMigration(s, room, s.config, gateway, side)
+                }
+            }
+        }
+    }
+
     fun refreshRoute() {
         main.launch { current?.takeIf { it.media && it.ready }?.let(::queryRoute) }
     }
@@ -444,7 +482,11 @@ internal class CatRoomTransport(
         return false
     }
 
-    private fun requestMigration(s: Session, old: Room, cfg: CatRtcSessionConfig, client: CatGatewayClient) {
+    private fun requestMigration(
+        s: Session, old: Room, cfg: CatRtcSessionConfig, client: CatGatewayClient,
+        stalled: AudioContinuity.Side? = null
+    ) {
+        val intent = s.intent
         fun active() = current === s && s.ready && !s.recovering && s.room === old && s.config === cfg
         if (!active() || s.migration?.isActive == true) return
         s.migration = s.scope.launch {
@@ -458,14 +500,25 @@ internal class CatRoomTransport(
                 return@launch // the next telemetry acknowledgement may request a retry
             }
             if (!active() || !verifyRoute(s, CatRoomRoute(fresh.roomId, fresh.provider, fresh.routeVersion))) return@launch
-            if (RoomRecovery.migration(cfg, fresh)) recover(s, old, client, fresh)
+            if (RoomRecovery.migration(cfg, fresh)) {
+                recover(s, old, client, fresh)
+            } else if (stalled != null && intent == s.intent && RoomRecovery.matches(cfg, fresh) &&
+                expected(s, old, stalled) && s.continuity.beginRepair(stalled)) {
+                // The WebRTC ADM is owned by the room. Rebuild it with the fresh grant,
+                // then verify the replacement's own callback before counting a restart.
+                recover(s, old, client, fresh, repairing = true)
+            }
         }
     }
 
-    private fun recover(s: Session, old: Room, client: CatGatewayClient, ticket: CatRtcSessionConfig? = null) {
+    private fun recover(
+        s: Session, old: Room, client: CatGatewayClient, ticket: CatRtcSessionConfig? = null,
+        repairing: Boolean = false
+    ) {
         if (current !== s || s.recovering || s.room !== old) return
         val original = s.config
         s.recovering = true
+        if (!repairing) s.continuity.disconnected()
         s.quality.reconnecting(replacing = true)
         s.routeQuery?.cancel()
         if (ticket == null) s.migration?.cancel()
@@ -543,7 +596,10 @@ internal class CatRoomTransport(
                 e.participant.identity?.value?.let { listener()?.onRemoteAudioMuted(it, false) }
             }
             is RoomEvent.TrackPublished -> if (e.participant === room.localParticipant) reconcileMic(s)
-            is RoomEvent.Reconnecting -> s.quality.reconnecting()
+            is RoomEvent.Reconnecting -> {
+                s.continuity.disconnected()
+                s.quality.reconnecting()
+            }
             is RoomEvent.Reconnected -> {
                 s.quality.recovered()
                 if (s.voiceMuted) s.blockCapture()
@@ -906,6 +962,7 @@ internal class CatRoomTransport(
                     snap.txTargetKbps = AudioSenderBudget.apply(mic, budget.kbps)
                     if (snap.nsEnabled == null) snap.nsEnabled = !s.voiceMuted && mic.options.noiseSuppression
                 }
+                if (s.media) snap.continuity = s.continuity.take()
                 enqueue(s, "stats", snap)
                 onSample(snap)
                 for (remote in snap.remoteAudio) {

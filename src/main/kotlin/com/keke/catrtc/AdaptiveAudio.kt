@@ -25,28 +25,57 @@ internal class AudioBudget(
     private var healthy = 0
     val kbps get() = profile.ceilingKbps * (4 - level) / 4
 
-    fun observe(report: UplinkReport?): String? {
-        if (report == null || !report.timestampUs.isFinite() || report.timestampUs <= startedUs) return null
-        val loss = report.lossPct?.takeIf { it in 0.0..100.0 }
-        val rtt = report.rttMs?.takeIf { it >= 0 }
-        if (loss == null && rtt == null) return null
+    private var moderateRtx = 0
+    private var severeRtx = 0
+    private var guarded = false
+    var freshFeedback = false
+        private set
+
+    private fun accept(report: UplinkReport): Boolean {
+        if (!report.timestampUs.isFinite() || report.timestampUs <= startedUs) return false
+        if (report.lossPct?.let { it in 0.0..100.0 } != true && (report.rttMs ?: -1) < 0) return false
         val prior = last
         if (prior != null && prior.stream == report.stream) {
-            if (report.timestampUs <= prior.timestampUs) return null
-            // On builds where a poll has its own timestamp, the monotonic
-            // round-trip count also guards against repeated receiver reports.
+            if (report.timestampUs <= prior.timestampUs) return false
             if (report.measurements != null && prior.measurements != null &&
-                report.measurements > 0 && report.measurements == prior.measurements) return null
+                report.measurements > 0 && report.measurements <= prior.measurements) return false
             if (report.timestampUs - prior.timestampUs > 10_000_000.0) {
                 strained = 0
                 healthy = 0
             }
-        } else {
+        } else if (prior != null) {
             level = 0
             strained = 0
             healthy = 0
+            moderateRtx = 0
+            severeRtx = 0
+            guarded = false
         }
         last = report
+        return true
+    }
+
+    fun observe(report: UplinkReport?, txKbps: Double? = null, retransmitKbps: Double? = null): String? {
+        freshFeedback = report != null && accept(report)
+        // Both byte deltas must belong to the same active outbound SSRC and time window.
+        // They can advance even when the remote RTCP report is unchanged.
+        val ratio = if (txKbps != null && txKbps.isFinite() && txKbps >= 16 &&
+            retransmitKbps != null && retransmitKbps in 0.0..txKbps) retransmitKbps / txKbps else null
+        moderateRtx = if (ratio != null && ratio >= 0.18) moderateRtx + 1 else 0
+        severeRtx = if (ratio != null && ratio >= 0.25) severeRtx + 1 else 0
+        val pressure = when {
+            severeRtx >= 2 -> 2
+            moderateRtx >= 2 -> 1
+            else -> 0
+        }
+        if (pressure > 0) {
+            guarded = true
+            level = maxOf(level, pressure)
+        }
+        val hold = guarded && ratio != null && ratio >= 0.08
+        if (hold) healthy = 0
+        val loss = report?.lossPct?.takeIf { freshFeedback && it in 0.0..100.0 }
+        val rtt = report?.rttMs?.takeIf { freshFeedback && it >= 0 }
         when {
             (loss ?: -1.0) >= 10.0 || (rtt ?: -1) >= 500 -> {
                 level = 2
@@ -59,13 +88,14 @@ internal class AudioBudget(
             }
             loss != null -> {
                 strained = 0
-                if (++healthy >= 6) {
+                if (!hold && ++healthy >= 6) {
                     level = maxOf(0, level - 1)
+                    if (level == 0) guarded = false
                     healthy = 0
                 }
             }
             // A low RTT alone is not evidence of zero loss.
-            else -> return null
+            pressure == 0 -> return null
         }
         return when (level) { 0 -> "good"; 1 -> "strained"; else -> "poor" }
     }
