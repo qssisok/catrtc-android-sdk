@@ -105,10 +105,88 @@ static int test_noise(int echo_enabled) {
     return !(reduction > 6 && fabs(gain)<3 && corr>.90);
 }
 
+// Run both the linear path and the combined NN path with known stereo
+// impulse responses. Move the direct arrival outside the old filter tail,
+// then back again. Score the near voice including its first 100 ms.
+static int test_path_change(int level) {
+    CatVoiceDsp *dsp = cat_voice_create(1, level);
+    if (!dsp) return 1;
+    static short history[RATE][2];
+    memset(history, 0, sizeof(history));
+    short far[N][2], mic[N][2];
+    double last[N][2] = {0};
+    int inferred = 0, failed = 0;
+    const int lags[] = {32, 290, 58};
+    for (int path=0; path<3; ++path) {
+        int delay = lags[path] * 48;
+        double input = 0, residual = 0, near = 0, out = 0, dot = 0, attack = 0, attack_dot = 0;
+        for (int block=0; block<1200; ++block) {
+            double voice[N][2];
+            for (int i=0; i<N; ++i) {
+                int n = block * N + i;
+                for (int c=0; c<2; ++c) {
+                    far[i][c] = history[n % RATE][c] = (short)(8500 * noise());
+                    double echo = .35 * history[(n + RATE - delay) % RATE][c] +
+                                  .14 * history[(n + RATE - delay - 17*48) % RATE][1-c] -
+                                  .095 * history[(n + RATE - delay - 74*48) % RATE][c] +
+                                  .055 * history[(n + RATE - delay - 123*48) % RATE][1-c];
+                    double t = 6.283185307179586 * n / RATE;
+                    voice[i][c] = block < 900 ? 0 : 2500 * sin((240+20*c)*t+12*sin(t)) +
+                        1850*sin((683+42*c)*t) + 870*sin(1610*t);
+                    mic[i][c] = (short)(echo + voice[i][c]);
+                    if (block>=700 && block<899) input += echo*echo;
+                }
+            }
+            inferred += cat_voice_process(dsp, &mic[0][0], &far[0][0]);
+            const int aligned = block - (level > 0);
+            for (int i=0; i<N; ++i) for (int c=0; c<2; ++c) {
+                double x = mic[i][c], y = level ? last[i][c] : voice[i][c];
+                if (aligned>=700 && aligned<899) residual += x*x;
+                if (aligned>=900) {
+                    near += y*y;
+                    out += x*x;
+                    dot += x*y;
+                    if (aligned<910) { attack += y*y; attack_dot += x*y; }
+                }
+                last[i][c] = voice[i][c];
+            }
+        }
+        double erle = 10*log10(input/fmax(1.,residual));
+        double corr = dot/sqrt(near*out), gain = 20*log10(dot/near);
+        double onset = 20*log10(attack_dot/attack);
+        unsigned changes = cat_voice_path_changes(dsp);
+        printf("NS %d path %d ms ERLE %.2f dB, gain %.2f dB, corr %.4f, onset %.2f dB, changes %u\n",
+            level,lags[path],erle,gain,corr,onset,changes);
+        if (!(erle>15 && corr>.9 && fabs(gain)<3 && fabs(onset)<3 && changes == (unsigned)path)) ++failed;
+    }
+    printf("NS %d frames with neural inference %d\n", level, inferred);
+    if (level ? !inferred : inferred) ++failed;
+    cat_voice_destroy(dsp);
+    return failed;
+}
+
+static int test_bypass(void) {
+    short mic[N][2] = {0}, ref[N][2] = {0};
+    CatVoiceDsp *dsp = cat_voice_create(0, 2);
+    if (!dsp) return 1;
+    int failed = cat_voice_process(dsp, &mic[0][0], &ref[0][0]);
+    cat_voice_destroy(dsp);
+    dsp = cat_voice_create(0, 0);
+    if (!dsp) return 1;
+    for (int i=0; i<N; ++i) for (int c=0;c<2;++c) mic[i][c]=ref[i][c]=(short)(18000*noise());
+    failed += cat_voice_process(dsp, &mic[0][0], &ref[0][0]);
+    failed += memcmp(mic,ref,sizeof(mic)) != 0;
+    cat_voice_destroy(dsp);
+    return failed;
+}
+
 int main(void) {
     int failed=test_echo(0);
     failed+=test_echo(1);
     failed+=test_noise(0);
     failed+=test_noise(1);
+    failed+=test_bypass();
+    failed+=test_path_change(0);
+    failed+=test_path_change(2);
     return failed;
 }

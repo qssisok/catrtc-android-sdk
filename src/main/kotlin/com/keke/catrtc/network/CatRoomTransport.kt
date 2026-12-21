@@ -22,6 +22,7 @@ import io.livekit.android.room.participant.RemoteParticipant
 import io.livekit.android.room.participant.ParticipantPermission
 import io.livekit.android.room.track.*
 import kotlinx.coroutines.*
+import livekit.org.webrtc.PeerConnection
 import livekit.org.webrtc.PeerConnectionFactory
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -101,6 +102,11 @@ internal class CatRoomTransport(
                     if (filter.echoEnabled) output.onPlayback = filter.local::offer
                 } else stereoInput = false
             }
+            if (!stereoInput && cfg.audioProfile != CatAudioProfile.STUDIO_DIRECT && policy.aiNsLevel > 0) {
+                // WebRTC retains echo cancellation on mono capture; the complete
+                // mono post-processor has access to both the voice and its gate.
+                meters.speech.monoDenoiser = StereoEcho.create(false, policy.aiNsLevel)
+            }
             meters.initialFallback = when {
                 !requested || stereoInput -> null
                 !cfg.stereoSupported -> "server"
@@ -111,6 +117,8 @@ internal class CatRoomTransport(
             output.onPlayback = null
             meters.speech.echo?.close()
             meters.speech.echo = null
+            meters.speech.monoDenoiser?.close()
+            meters.speech.monoDenoiser = null
         }
         fun hasEcho() = meters.speech.echo?.echoEnabled == true || mic?.options?.echoCancellation == true
         val job = SupervisorJob()
@@ -141,7 +149,8 @@ internal class CatRoomTransport(
             val track = mic ?: return false
             if (!media || config.audioProfile == CatAudioProfile.STUDIO_DIRECT) return true
             val mixing = !stopping && meters.speech.stereoInput && output.mixer.wantsPublish()
-            val ns = meters.speech.echo == null && !mixing && config.device3APolicy.aiNsLevel > 0
+            val ns = meters.speech.echo == null && !mixing && !meters.speech.monoNsReady &&
+                config.device3APolicy.aiNsLevel > 0
             val echo = meters.speech.echo == null && config.device3APolicy.aecMode != "off"
             val next = track.options.copy(noiseSuppression = ns, echoCancellation = echo)
             if (track.options != next) {
@@ -381,7 +390,15 @@ internal class CatRoomTransport(
         val room = makeRoom(cfg, s)
         s.room = room
         withTimeout(15_000) {
-            room.connect(endpoint, cfg.token, ConnectOptions(autoSubscribe = true, singlePeerConnection = false))
+            // NetEq owns adaptive delay per receiver. M150 exposes rapid catch-up
+            // through the peer configuration, not a per-receiver target setter.
+            // Keep LiveKit's normal ICE gathering and unified plan defaults.
+            val rtc = PeerConnection.RTCConfiguration(emptyList()).apply {
+                sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+                continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
+                audioJitterBufferFastAccelerate = true
+            }
+            room.connect(endpoint, cfg.token, ConnectOptions(autoSubscribe = true, singlePeerConnection = false, rtcConfig = rtc))
             while (room.state == Room.State.CONNECTING || room.state == Room.State.RECONNECTING) delay(25)
         }
         currentCoroutineContext().ensureActive()

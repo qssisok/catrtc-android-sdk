@@ -35,7 +35,7 @@ internal class RoomSpeechMonitor(
     private val analyzer = ToneBasis()
     private var fresh = false
     private var micAt = 0L
-    private var enabled = false
+    @Volatile private var enabled = false
     private var aec = false
     private var referenceAt = 0L
     private var toneHz = 0.0
@@ -65,8 +65,9 @@ internal class RoomSpeechMonitor(
         aec = useAec
     }
 
-    @Synchronized fun stop() {
-        enabled = false
+    @Synchronized fun resetPath() {
+        echo?.resetPath()
+        monoDenoiser?.resetPath()
         fresh = false
         mic.fill(0f)
         previousRender.fill(0f)
@@ -80,6 +81,12 @@ internal class RoomSpeechMonitor(
         gain = 0.0
         corrected = 0
         peak = -1.0
+        micAt = 0L
+    }
+
+    @Synchronized fun stop() {
+        enabled = false
+        resetPath()
     }
 
     @Synchronized fun take(): Reading {
@@ -118,13 +125,19 @@ internal class RoomSpeechMonitor(
         override fun isEnabled() = true
         override fun initializeAudioProcessing(sampleRateHz: Int, numChannels: Int) {
             planes = numChannels
-            if (!output && stereoInput != (numChannels == 2)) {
-                stereoInput = numChannels == 2
+            resetAudioProcessing(sampleRateHz)
+        }
+        override fun resetAudioProcessing(newRate: Int) {
+            rate = newRate
+            if (output) return
+            val stereo = planes == 2
+            val mono = planes == 1 && rate == 48000 && monoDenoiser != null
+            if (stereoInput != stereo || monoNsReady != mono) {
+                stereoInput = stereo
+                monoNsReady = mono
                 onStereoChanged()
             }
-            rate = sampleRateHz
         }
-        override fun resetAudioProcessing(newRate: Int) { rate = newRate }
         override fun processAudio(numBands: Int, numFrames: Int, buffer: ByteBuffer) {
             // The WebRTC m150 JNI bridge exposes channels()[0] only. Never edit
             // this partial view of a stereo frame; the complete PCM16 callback owns it.
@@ -137,15 +150,21 @@ internal class RoomSpeechMonitor(
                 if (output) reference(buffer, rate, numFrames)
                 else {
                     processed(buffer, numFrames)
-                    if (!buffer.isReadOnly) mixer?.post(buffer, numFrames, planes)
+                    if (!buffer.isReadOnly) {
+                        if (enabled && numFrames == N) monoDenoiser?.processMono(buffer)
+                        mixer?.post(buffer, numFrames, planes)
+                    }
                 }
             } finally { buffer.order(order) }
         }
     }
 
+    @Volatile var monoNsReady = false
+        private set
     @Volatile var stereoInput = false
         private set
     @Volatile var echo: StereoEcho? = null
+    @Volatile var monoDenoiser: StereoEcho? = null
     val raw = PcmMeter()
     private val planes = ByteBuffer.allocate(2 * N * 4).order(ByteOrder.nativeOrder())
     val capture = object : AudioBufferCallback {
@@ -169,6 +188,7 @@ internal class RoomSpeechMonitor(
                 // AudioRecord's SamplesReadyCallback follows this callback and
                 // already includes music. Meter both original channels here.
                 raw.sink.onData(buffer, 16, sampleRate, channelCount, N, captureTimeNs)
+                if (!enabled) for (i in 0 until bytesRead) buffer.put(i, 0)
                 filter?.process(buffer, channelCount)
                 if (!stereoInput || channelCount != 2) return captureTimeNs
                 for (i in 0 until N) {

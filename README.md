@@ -1,6 +1,6 @@
 # CatRTC Android SDK
 
-**1.3.0 · Android 8.0+ · arm64-v8a / armeabi-v7a · JDK 17**
+**1.4.0 · Android 8.0+ · arm64-v8a / armeabi-v7a · JDK 17**
 
 用两个不同的 UID 加入同一语聊房，即可在 Android、iOS 和 Windows 之间收发语音。上麦后由用户控制麦克风，下麦后继续收听。网关与 SFU 由接入方部署。
 
@@ -31,11 +31,11 @@ android {
 }
 
 dependencies {
-    implementation("com.keke.catrtc:catrtc-android-sdk:1.3.0")
+    implementation("com.keke.catrtc:catrtc-android-sdk:1.4.0")
 }
 ~~~
 
-需要本地源时，从 [Android 发行页](https://github.com/qssisok/catrtc-android-sdk/releases/tag/v1.3.0) 下载 `catrtc-maven.zip`，按 SHA256SUMS 校验并解压至项目根目录的 catrtc-maven 文件夹。将第一个仓库的 URL 表达式替换为 `uri(rootDir.resolve("catrtc-maven"))`。第三方依赖仍从 Google Maven、Maven Central 和上述 JitPack 源获取。
+需要本地源时，从 [Android 发行页](https://github.com/qssisok/catrtc-android-sdk/releases/tag/v1.4.0) 下载 `catrtc-maven.zip`，按 SHA256SUMS 校验并解压至项目根目录的 catrtc-maven 文件夹。将第一个仓库的 URL 表达式替换为 `uri(rootDir.resolve("catrtc-maven"))`。第三方依赖仍从 Google Maven、Maven Central 和上述 JitPack 源获取。
 
 ## 语聊房接入
 
@@ -56,6 +56,11 @@ fun describeNetwork(s: CatMediaSample): String = listOfNotNull(
     s.txTargetKbps?.let { "发送上限 ${it} kbps" },
     s.txKbps?.let { "发送实测 ${it.toInt()} kbps" },
     s.concealedSamples?.let { "补偿 ${it} 个样本" },
+    s.jitterBufferMs?.let { "实际缓冲 ${it} ms" },
+    s.jitterTargetMs?.let { "目标缓冲 ${it} ms" },
+    s.txRetransmitKbps?.let { "上行重传 ${it} kbps" },
+    s.rxNackCount?.let { "下行 NACK ${it} 次" },
+    s.neuralNsEnabled?.let { if (it) "本期执行了神经降噪" else "本期未执行神经降噪" },
     s.nsEnabled?.let { if (it) "人声降噪已开" else "人声降噪已关" }
 ).joinToString(" · ")
 
@@ -106,22 +111,35 @@ class RoomAudio(
 }
 ~~~
 
-## 1.3.0 弱网和语音处理
+## 1.4.0 弱网和语音处理
 
-从 1.2.0 升级时，只需更新依赖并重新编译。原有入房、授权、麦位和音乐控制调用保持不变。在 `onMediaSample` 回调里读取新字段，例如用示例的 `describeNetwork(sample)` 展示本期可用数据。旧网关和旧看板需同步升级才能展示全部新增指标。
+从 1.3.0 升级时，只需更新依赖并重新编译。原有入房、授权、麦位和音乐控制调用保持不变。在 `onMediaSample` 回调里读取新字段，例如用示例的 `describeNetwork(sample)` 展示本期可用数据。旧网关和旧看板需同步升级才能展示全部新增指标。
 
 | CatMediaSample | 水晶球 | 说明 |
 | --- | --- | --- |
+| `jitterBufferMs` | `jitter_buffer_ms` | 接收端本周期的平均实际缓冲时长，单位为毫秒。 |
+| `jitterTargetMs` | `jitter_target_ms` | 接收端本周期的平均目标缓冲时长，单位为毫秒。 |
+| `txRetransmitKbps` | `tx_retransmit_kbps` | 本次发布音轨实际重传字节增量折算的上行 kbps。 |
+| `rxNackCount` | `rx_nack_count` | 接收端本周期发送的 NACK 报告次数。一份报告可请求多个包，不能据此计算恢复包数。 |
+| `neuralNsEnabled` | `neural_ns_enabled` | 本周期发声时至少有一帧麦克风数据实际执行神经推理。静音、静音帧旁路、模型不可用或只用传统算法时为 false，无采集时可为空。 |
 | `txTargetKbps` | `tx_target_kbps` | 当前音频 RTP 发送器实际回读的编码上限。与包含冗余、编码波动和拥塞控制影响的实测 `txKbps` 分开显示。 |
 | `networkState` | `network_state` | 根据对端返回的上行 RTCP 报告选择的档位。重复报告和无有效反馈的周期留空。 |
 | `nsEnabled` | `ns_enabled` | 当前人声降噪是否工作。仅发伴奏时为 false，未发布时留空。 |
 | `concealedSamples` | `concealed_samples` | 所有活动接收音轨本周期由解码端补偿的样本数增量。首次观测、订阅集合变化、计数器重置或缺失时留空。数值 0 表示本周期实测没有补偿。 |
 
+**缓冲与重传**　WebRTC 的 NetEq 按到包情况动态调整播放缓冲，启用积压时加速追赶。Android 的当前 WebRTC 接口未开放逐接收器的目标延迟设置。上述毫秒数由所有活动接收流的累计时长增量之和除以实际发出样本数增量之和，再换算并四舍五入。首次采样、换流、计数缺失或回退时相应结果为空。未发出样本时无时延均值。目标和实际缓冲都不代表端到端时延。
+
+接收者核对两种缓冲值、NACK 和补偿样本数，发送者核对当前轨道的重传和总码率。同房其他人的下行重传由媒体节点负责。SDK 不把对端的 NACK 当成本机上行重传。媒体节点上的重传限流需要对应服务端支持。缺测保留空值，实测增量为零才显示 0。
+
 **弱网恢复**　SDK 在同一条发送轨上修改编码预算，保留媒体音路由、声道选择和麦位状态。音乐档的 `good / strained / poor` 分别对应 128 / 96 / 64 kbps，语音档为 48 / 36 / 24，声卡档为 192 / 144 / 96。单次上行丢包率达到 10% 或往返时延达到 500 ms 时进入 poor。连续两份报告达到 3% 或 250 ms 时从 good 转为 strained。连续六份健康报告上调一级。测量缺失时保留当前预算。重上麦或恢复发布后，SDK 只使用当前发送器、本次发布开始后的反馈。在第一份有效报告到达前，`networkState` 与 `txLossPct` 留空。发送器只有在参数回读成功后才报告上限。读取或修改失败时保留现有发送轨。
 
 加密房关闭上行 RED 封装以减少冗余流量。未加密房保留原有 RED 请求。两种场景都保留 Opus 带内纠错协商和 WebRTC 丢包补偿。NACK 重传取决于接收端与媒体节点的实际协商。排查时应同时核对接收端的 NACK、丢包、FEC 和补偿计数。上行目标与实测码率之差无法说明重传是否成功。适配层使用 LiveKit Android 2.32.0 的 JVM 音频发送器接口。强制覆盖 LiveKit 或 WebRTC 版本前，需重新验证动态调整、回读和断网重连。
 
-**人声处理**　音乐档双声道采集时，SDK 先用本地和远端播放参考消除回声，再用 SpeexDSP 的频谱估计、噪声底和说话概率处理人声。降噪增加一个 10 ms 处理块的延时。持续近讲时保留更多经回声处理的人声，之后再混入独立左右伴奏。按网关 `device3APolicy` 执行，`aiNsLevel = 0` 关闭降噪。语音和兼容单声道路径沿用 WebRTC 的人声处理，声卡直通绕过 3A。实际外放听感请用目标真机复核。
+**人声处理**　双声道音乐档下，麦克风先通过独立回声消除，再进入本地降噪和音效处理，最后才混入左右伴奏。回声参考来自真实远端播放和本地伴奏。算法在最近的播放历史中检索主反射，连续确认清晰的时延变化后切换参考点并重建自适应滤波。双讲和有歧义的周期信号不会单独触发切换。设备路由变化、静音和撤麦时重置处理历史。
+
+降噪使用 [Xiph RNNoise v0.1](https://github.com/xiph/rnnoise/tree/v0.1) 内置模型和 SpeexDSP 频谱估计，结合谐波连续性、语音概率和噪声底保护近讲人声。两条处理支路共享一帧 10 ms 的对齐延迟。模型不可用时保留可用的传统降噪。语音和兼容单声道路径使用 WebRTC 回声消除，48 kHz 单声道处理可用时再单独处理人声。声卡直通绕过 3A，网关 `device3APolicy.aiNsLevel = 0` 关闭降噪。库的来源和本地修改见 [CMake 构建文件](src/main/cpp/CMakeLists.txt)，AAR 的 assets 包含两个第三方许可。
+
+运行 `sh src/test/cpp/run.sh` 可以复现受控音频测试，包括多次反射、32 → 290 → 58 ms 路径切换、近讲起音和持续双讲。它使用合成信号测量回声衰减、信号相关性和语音增益。实机扬声器、系统音效和非线性失真需要在目标设备另行复核。
 
 ## 娱乐音频
 
@@ -170,7 +188,7 @@ class MusicControls(private val rtc: CatRtcEngineImpl) {
 
 1. 上行、下行和播放端点分别测量。`requestedChannels` 表示本地请求，`music?.txChannels` 是实际送编码的 PCM 声道数，`remoteAudio[i].rxChannels` 来自对应远端的解码回调，`playoutChannels` 来自 AudioTrack 的实际播放回调。缺省表示当期没有有效测量。两个声道也可能承载完全相同的样本，核验时应让源文件左右声道播放不同频率，并在对端分别测量两种频率的左右能量。
 2. 兼容 SFU 须在发布和更新名为 `catrtc-music-stereo` 的麦克风音轨时保留双声道设置。请求双声道但只能使用单声道时检查 `channelFallback`。旧网关缺少能力或明确不支持时为 `server`，设备、处理链或强制回声策略不支持时为 `capture`，双声道采集后实际协商为单声道时为 `negotiation`。用户主动选择单声道不算降级。采集链不可用时保留 WebRTC 单声道回声消除。重新建连会按新会话重新判断。
-3. 音乐档使用自动回声策略且双声道可用时，独立原生滤波器先处理麦克风，再混入左右伴奏。回声参考取自 WebRTC 实际播放 PCM 和已写入本地播放器的 PCM。不会在混合后的总线上重复做回声消除，混入音乐期间也不会对整个音乐总线降噪。单声道路径继续使用 WebRTC 处理人声，随后混入伴奏。声卡直通和服务端明确关闭回声消除时不启用该处理。
+3. 音乐档使用自动回声策略且双声道可用时，独立原生滤波器先处理麦克风，再混入左右伴奏。回声参考取自 WebRTC 实际播放 PCM 和已写入本地播放器的 PCM。不会在混合后的总线上重复做回声消除，混入音乐期间也不会对整个音乐总线降噪。单声道路径继续使用 WebRTC 消除回声，随后处理人声并混入伴奏。声卡直通和服务端明确关闭回声消除时不启用该处理。
 4. `captureLevel` 测量原始录音。双声道下 `audioLevel` 测量回声处理、变声和混响后的人声，不包含伴奏。独立原生路径的 `echoProcessedFrames` 是本周期通过滤波器的采样帧数，仅供本机诊断。麦克风单独静音时仍可处理被清零的采集帧。不能从框架音轨自身的回声开关推断整条链路的状态。
 5. WebRTC 的 Opus 立体声解码开关是进程级设置。此版在每次创建房间（含断网后重建、切换备用地址）前通过 `initializeFieldTrials` 启用 `WebRTC-Audio-OpusDecodeStereoByDefault`，保留所依赖 LiveKit 的默认选项。该入口已被 WebRTC 标记弃用。宿主若自行配置同一 WebRTC 库，或升级 LiveKit，请复测首进房、退房重进与断网重连后解码和实际播放的左右分离。
 6. 原生滤波器使用 [SpeexDSP 1.2.1](https://www.speex.org/downloads/) 的多通道回声消除模块。[许可](src/main/cpp/speexdsp/COPYING)随源码及 AAR 内的 `assets/catrtc-speexdsp-LICENSE.txt` 分发。支持 arm64-v8a、armeabi-v7a。开发机运行 `sh src/test/cpp/run.sh` 可检查合成延迟回声与双讲人声，仍需在目标设备上实测外放。

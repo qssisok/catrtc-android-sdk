@@ -51,6 +51,21 @@ data class CatMediaSample(
     var concealedSamples: Long? = null
         internal set
 
+    /** Weighted observed and target NetEq playout delay this interval, in milliseconds. */
+    var jitterBufferMs: Int? = null
+        internal set
+    var jitterTargetMs: Int? = null
+        internal set
+    /** Measured retransmitted RTP payload, excluding primary traffic. */
+    var txRetransmitKbps: Double? = null
+        internal set
+    /** Count of sent feedback reports, not packets recovered. */
+    var rxNackCount: Long? = null
+        internal set
+    /** True only after microphone samples actually went through the neural model. */
+    var neuralNsEnabled: Boolean? = null
+        internal set
+
     var remoteAudio: List<CatRemoteAudioSample> = emptyList()
         internal set
     /** WebRTC render reference before OS volume and physical output. */
@@ -102,6 +117,11 @@ data class CatMediaSample(
         put("network_state", networkState)
         put("ns_enabled", nsEnabled)
         put("concealed_samples", concealedSamples)
+        put("jitter_buffer_ms", jitterBufferMs)
+        put("jitter_target_ms", jitterTargetMs)
+        put("tx_retransmit_kbps", txRetransmitKbps)
+        put("rx_nack_count", rxNackCount)
+        put("neural_ns_enabled", neuralNsEnabled)
         put("tx_bitrate_kbps", txKbps)
         put("rx_bitrate_kbps", rxKbps)
         put("tx_loss_pct", txLossPct)
@@ -221,6 +241,8 @@ internal class CatMediaStatistics(
     val mic = PcmMeter()
     var budget: AudioBudget? = null
     private val concealment = ConcealmentWindow()
+    private val receive = ReceiveWindow()
+    private var lastRoute: Pair<Int?, Int?>? = null
     private val tx = RtpWindow()
     private val rx = RtpWindow()
     private val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -308,6 +330,17 @@ internal class CatMediaStatistics(
         val concealed = concealment.sample(down.filter { it.type == "inbound-rtp" && it.audio() }.associate {
             it.id + "/" + it.members["ssrc"] to it.n("concealedSamples")?.toLong()
         })
+        val timing = receive.sample(down.filter { it.type == "inbound-rtp" && it.audio() }.associate {
+            it.id + "/" + it.members["ssrc"] to ReceiveWindow.Counters(
+                it.n("jitterBufferEmittedCount")?.toLong(), it.n("jitterBufferDelay")?.toDouble(),
+                it.n("jitterBufferTargetDelay")?.toDouble(), it.n("nackCount")?.toLong()
+            )
+        })
+        val sender = up.singleOrNull { it.type == "outbound-rtp" && it.audio() && it.members["active"] != false }
+        val retransmit = publication?.retransmissions?.sample(
+            sender?.n("ssrc")?.let { sender.id + "/" + it }, sender?.timestampUs,
+            sender?.n("retransmittedBytesSent")?.toLong()
+        )
         val recorded = mic.take()
         val cap = speech.raw.take().takeIf { it.frames > 0 } ?: recorded
         val sent = speech.take()
@@ -325,14 +358,22 @@ internal class CatMediaStatistics(
             val usage = if (media) AudioAttributes.USAGE_MEDIA else AudioAttributes.USAGE_VOICE_COMMUNICATION
             audio.getAudioDevicesForAttributes(AudioAttributes.Builder().setUsage(usage).build()).firstOrNull()
         }.getOrNull() else null
-        val input = if (sending) runCatching {
-            audio.activeRecordingConfigurations.singleOrNull()?.audioDevice?.type
+        val recorder = if (sending) runCatching {
+            audio.activeRecordingConfigurations.singleOrNull()?.audioDevice
         }.getOrNull() else null
+        val input = recorder?.type
+        val routeIdentity = recorder?.id to device?.id
+        if (sending && lastRoute != null && lastRoute != routeIdentity) speech.resetPath()
+        lastRoute = routeIdentity.takeIf { sending }
         CatMediaSample(role, !voiceSending, (if (media) sent.level else cap.level).takeIf { voiceSending }, txRate, rxRate, report?.lossPct?.takeIf { state != null },
             loss, rtt, jitter, mode, route(input), route(device?.type), cap.rate ?: decoded.rate,
             connection(), decoded.frames, decoded.level).also {
             it.networkState = state
             it.concealedSamples = concealed
+            it.jitterBufferMs = timing.bufferMs
+            it.jitterTargetMs = timing.targetMs
+            it.rxNackCount = timing.nacks
+            it.txRetransmitKbps = retransmit
             it.remoteAudio = java.util.Collections.unmodifiableList(playback.snapshot(streams))
             it.playbackInterrupted = playback.interrupted
             it.renderFrames = rendered.frames
@@ -343,11 +384,16 @@ internal class CatMediaStatistics(
             playedChannels = null
             it.channelFallback = channelFallback(requested, initialFallback, it.music?.txChannels, cap.channels)
             val filter = speech.echo
-            val processedFrames = filter?.takeFrames() ?: 0
+            val activity = filter?.takeActivity()
+            val mono = speech.monoDenoiser?.takeActivity()
+            val processedFrames = activity?.frames ?: 0
             if (filter?.echoEnabled == true) it.echoProcessedFrames = processedFrames
             if (sending && media) {
                 it.aecEnabled = if (filter == null) currentAec ?: sent.echo else it.echoProcessedFrames > 0
                 if (filter != null) it.nsEnabled = voiceSending && filter.nsEnabled && processedFrames > 0
+                val neuralFrames = (activity?.neuralFrames ?: 0) + (mono?.neuralFrames ?: 0)
+                it.neuralNsEnabled = voiceSending && neuralFrames > 0
+                if (voiceSending && (mono?.frames ?: 0L) > 0) it.nsEnabled = true
             }
             if (voiceSending) {
                 it.captureLevel = cap.level

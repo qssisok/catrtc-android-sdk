@@ -18,6 +18,7 @@ internal class AudioBudget(
     private val profile: CatAudioProfile,
     val startedUs: Double = 0.0
 ) {
+    val retransmissions = RetransmitWindow()
     private var last: UplinkReport? = null
     private var level = 0
     private var strained = 0

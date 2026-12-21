@@ -44,11 +44,11 @@ internal class RenderQueue {
 }
 
 /** Microphone-only echo processing, before the stereo music bus. */
-internal class StereoEcho private constructor(val echoEnabled: Boolean, noiseLevel: Int) : AutoCloseable {
+internal class StereoEcho private constructor(val echoEnabled: Boolean, private val noiseLevel: Int) : AutoCloseable {
     val nsEnabled = noiseLevel > 0
     private external fun createFilter(echo: Boolean, noiseLevel: Int): Long
     private external fun destroyFilter(handle: Long)
-    private external fun cancelEcho(handle: Long, microphone: ShortArray, reference: ShortArray)
+    private external fun cancelEcho(handle: Long, microphone: ShortArray, reference: ShortArray): Boolean
 
     private var handle = createFilter(echoEnabled, noiseLevel)
     val remote = RenderQueue()
@@ -58,7 +58,49 @@ internal class StereoEcho private constructor(val echoEnabled: Boolean, noiseLev
     private val accompaniment = ShortArray(960)
     private var processed = 0L
 
-    @Synchronized fun takeFrames(): Long = processed.also { processed = 0 }
+    private var neural = 0L
+    private var dirty = false
+    data class Activity(val frames: Long, val neuralFrames: Long)
+    @Synchronized fun takeActivity() = Activity(processed, neural).also {
+        processed = 0
+        neural = 0
+    }
+
+    // Recreate the AEC, overlapped frame and model state only on a control
+    // thread, never on the 10 ms callback. No previous voice crosses a mute.
+    @Synchronized fun resetPath() {
+        remote.clear()
+        local.clear()
+        if (handle != 0L && dirty) {
+            val next = createFilter(echoEnabled, noiseLevel)
+            destroyFilter(handle)
+            handle = next
+            dirty = false
+        }
+        microphone.fill(0)
+        reference.fill(0)
+        accompaniment.fill(0)
+        processed = 0
+        neural = 0
+    }
+
+    private fun runFilter() {
+        dirty = true
+        if (cancelEcho(handle, microphone, reference)) neural += 480
+        processed += 480
+    }
+
+    /** Mono post-processor receives float PCM after WebRTC AEC and before music. */
+    @Synchronized fun processMono(buffer: ByteBuffer) {
+        if (handle == 0L || buffer.isReadOnly || buffer.remaining() < 480 * 4) return
+        for (i in 0 until 480) {
+            val value = buffer.getFloat(buffer.position() + i * 4).toInt().coerceIn(-32768, 32767).toShort()
+            microphone[2*i] = value
+            microphone[2*i+1] = value
+        }
+        runFilter()
+        for (i in 0 until 480) buffer.putFloat(buffer.position() + i * 4, microphone[2*i].toFloat())
+    }
 
     @Synchronized fun process(buffer: ByteBuffer, channels: Int) {
         if (handle == 0L) {
@@ -75,11 +117,10 @@ internal class StereoEcho private constructor(val echoEnabled: Boolean, noiseLev
         for (i in microphone.indices) {
             microphone[i] = buffer.getShort(if (channels == 2) i * 2 else i and -2)
         }
-        cancelEcho(handle, microphone, reference)
+        runFilter()
         for (i in 0 until channels * 480) {
             buffer.putShort(i * 2, microphone[if (channels == 2) i else i * 2])
         }
-        processed += 480
     }
 
     @Synchronized override fun close() {
