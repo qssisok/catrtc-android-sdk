@@ -1,6 +1,6 @@
 # CatRTC Android SDK
 
-**1.4.0 · Android 8.0+ · arm64-v8a / armeabi-v7a · JDK 17**
+**1.5.0 · Android 8.0+ · arm64-v8a / armeabi-v7a · JDK 17**
 
 用两个不同的 UID 加入同一语聊房，即可在 Android、iOS 和 Windows 之间收发语音。上麦后由用户控制麦克风，下麦后继续收听。网关与 SFU 由接入方部署。
 
@@ -31,11 +31,11 @@ android {
 }
 
 dependencies {
-    implementation("com.keke.catrtc:catrtc-android-sdk:1.4.0")
+    implementation("com.keke.catrtc:catrtc-android-sdk:1.5.0")
 }
 ~~~
 
-需要本地源时，从 [Android 发行页](https://github.com/qssisok/catrtc-android-sdk/releases/tag/v1.4.0) 下载 `catrtc-maven.zip`，按 SHA256SUMS 校验并解压至项目根目录的 catrtc-maven 文件夹。将第一个仓库的 URL 表达式替换为 `uri(rootDir.resolve("catrtc-maven"))`。第三方依赖仍从 Google Maven、Maven Central 和上述 JitPack 源获取。
+需要本地源时，从 [Android 发行页](https://github.com/qssisok/catrtc-android-sdk/releases/tag/v1.5.0) 下载 `catrtc-maven.zip`，按 SHA256SUMS 校验并解压至项目根目录的 catrtc-maven 文件夹。将第一个仓库的 URL 表达式替换为 `uri(rootDir.resolve("catrtc-maven"))`。第三方依赖仍从 Google Maven、Maven Central 和上述 JitPack 源获取。
 
 ## 语聊房接入
 
@@ -51,7 +51,15 @@ import android.content.Context
 import com.keke.catrtc.*
 import com.keke.catrtc.network.CatGatewayClient
 
+// 在后台线程取票。可不指定首选地域。
+fun requestSession(gateway: CatGatewayClient, uid: String, roomId: String, preference: String?) =
+    gateway.fetchTokenSession(uid, roomId, preferredRegion = preference)
+
 fun describeNetwork(s: CatMediaSample): String = listOfNotNull(
+    s.joinMs?.let { "入房 ${it} ms" },
+    s.firstAudioMs?.let { "首次远端音频 ${it} ms" },
+    s.reconnectCount?.let { "已重连 ${it} 次" },
+    s.emittedSamples?.let { "发出 ${it} 个接收样本" },
     s.networkState,
     s.txTargetKbps?.let { "发送上限 ${it} kbps" },
     s.txKbps?.let { "发送实测 ${it.toInt()} kbps" },
@@ -111,7 +119,27 @@ class RoomAudio(
 }
 ~~~
 
-## 1.4.0 弱网和语音处理
+## 1.5.0 通话质量与跨节点恢复
+
+从 1.4.0 升级时，更新依赖并重新编译宿主和所有调用取票方法、会话配置构造或 `copy` 的模块。旧网关可继续接入，展示新增指标、跨地域分配和主动迁移需同步升级服务端。
+
+使用同一个 `CatGatewayClient` 获取会话并创建引擎。`preferredRegion` 只向网关建议新房地域，已有房间按网关绑定加入。会话的 `region` 和 `nodeId` 是可选的逻辑标识，接入方不能据此拼接地址。网关根据已验证的凭证确认地域、节点和路由版本。
+
+收到成功遥测回执里的 `data.rejoin_required = true` 时，SDK 通过原网关重新取票，同一时间只触发一次切换。新票的房间和用户必须匹配，跨节点切换还要求路由版本更新。旧房间先停止发送，成功连接新房间后根据新麦权和用户当前静音状态决定是否恢复发布。离房、换房或凭证已更新后的陈旧回执会被忽略。普通续票继续使用原接口。旧网关未提供迁移指令时保留原有断线恢复机制。
+
+| CatMediaSample | 水晶球 | 核对方法 |
+| --- | --- | --- |
+| `carrier` | `carrier` | 只有宿主获用户授权后设置 `gateway.telemetryCarrier = brand` 才会随事件上报。品牌名称最多 48 个 UTF-8 字节。赋值 `null` 后停止上报，SDK 不读取 SIM 信息或推断运营商。 |
+| `callId` | `call_id` | 一次显式入房对应一个随机 UUID。自动恢复沿用，同一用户退出后再入房会更换。 |
+| `sampleSeq` | `sample_seq` | 入房事件占用序号 1，周期采样和离房事件继续递增。上报未送达会出现缺号，不能直接当成音频丢包。 |
+| `joinMs` | `join_ms` | 从 SDK 发起连接到确认首次进入媒体房的单调时钟耗时，单位为毫秒。 |
+| `firstAudioMs` | `first_audio_ms` | 从同一起点到首次远端 PCM 解码回调的耗时，包含等待他人发布的时间。静音帧也计入，未收到帧则缺省。 |
+| `reconnectCount` | `reconnect_count` | 仅累计已完成的媒体重连。首次连接、失败的重试和单独续票均不计入。 |
+| `emittedSamples` | `emitted_samples` | 当前接收轨道的 WebRTC 抖动缓冲发出样本数增量之和。首次观测、换轨、缺测或计数器重置时缺省。 |
+
+用 `callId` 和 `sampleSeq` 对齐客户端同一事件与水晶球记录。计算补偿占比时，在两种计数都有实测值的相同窗口内，用 `concealedSamples` 的总和除以 `emittedSamples` 的总和。分母为零时不计算。首帧回调并不能确认用户已经听到扬声器声音。
+
+## 弱网和语音处理
 
 从 1.3.0 升级时，只需更新依赖并重新编译。原有入房、授权、麦位和音乐控制调用保持不变。在 `onMediaSample` 回调里读取新字段，例如用示例的 `describeNetwork(sample)` 展示本期可用数据。旧网关和旧看板需同步升级才能展示全部新增指标。
 

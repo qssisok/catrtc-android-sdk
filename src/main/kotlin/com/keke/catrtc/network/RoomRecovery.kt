@@ -33,6 +33,11 @@ internal class RoomRecovery(
                 fresh.routeVersion >= old.routeVersion && !fresh.wsUrl.isNullOrBlank() && fresh.token.isNotBlank() &&
                 (old.encryptionKey == null || fresh.encryptionKey != null)
 
+        // Only a newer, gateway-issued ticket may initiate a node handoff.
+        // Ordinary offline recovery can rejoin the same node and version.
+        fun migration(old: CatRtcSessionConfig, fresh: CatRtcSessionConfig): Boolean =
+            matches(old, fresh) && fresh.routeVersion > old.routeVersion
+
         fun resumeMic(role: CatRole, wantsMic: Boolean, allowed: Boolean): Boolean =
             role == CatRole.BROADCASTER && wantsMic && allowed
     }

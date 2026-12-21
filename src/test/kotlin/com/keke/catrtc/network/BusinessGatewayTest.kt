@@ -27,9 +27,12 @@ class BusinessGatewayTest {
                     val auth = fields["authorization"]
                     val id = fields["x-keke-uid"]
                     headers.add("$operation $method $auth $id")
-                    if (operation == "fallback") reports.add(JSONObject(String(body)))
+                    if (method == "POST") reports.add(JSONObject(String(body)))
                     val data = JSONObject().put("room_id", "42").put("uid", "me").put("provider", "catrtc")
                         .put("route_version", 5000000000L).put("token", "rtc")
+                    if (operation == "token") data.put("catrtc_config",JSONObject()
+                        .put("region","west").put("node_id","node-a"))
+                    if (operation == "telemetry") data.put("rejoin_required",true)
                     val bytes = JSONObject().put("code", 0).put("data", data).toString().toByteArray()
                     val response = "HTTP/1.1 200 OK\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
                     socket.getOutputStream().write(response.toByteArray() + bytes)
@@ -39,13 +42,22 @@ class BusinessGatewayTest {
         try {
             var number = 0
             val client = CatGatewayClient("http://127.0.0.1:${server.localPort}") { "biz${++number}" }
-            val cfg = client.fetchTokenSession("me", "42", deviceModel = "model", osVersion = "35")
+            val cfg = client.fetchTokenSession("me", "42", deviceModel = "model", osVersion = "35", preferredRegion = " west ")
             assertEquals(5000000000L, cfg.routeVersion)
             assertFalse(cfg.stereoSupported)
+            assertEquals("west",cfg.region)
+            assertEquals("node-a",cfg.nodeId)
+            assertEquals("west",reports.first().getString("preferred_region"))
             assertEquals(cfg.routeVersion, client.fetchRoute("me", "42").routeVersion)
             client.reportFallback("me", "42", 2001, "test", routeVersion = cfg.routeVersion)
-            client.reportTelemetry(cfg, "stats", null)
-            assertEquals(5000000000L, reports.single().getLong("route_version"))
+            val call = com.keke.catrtc.CallQuality { 55L }
+            call.joined()
+            assertTrue(client.reportTelemetry(cfg, "stats", null, call.next()))
+            assertEquals(5000000000L, reports[1].getLong("route_version"))
+            assertEquals(call.id, reports.last().getString("call_id"))
+            assertEquals(1L, reports.last().getLong("sample_seq"))
+            for (key in listOf("region", "node_id","route_version","preferred_region"))
+                assertFalse(reports.last().has(key))
             assertEquals(listOf("token POST Bearer biz1 null", "route GET Bearer biz2 null",
                 "fallback POST Bearer biz3 null", "telemetry POST Bearer rtc me"), headers)
             assertThrows(IllegalArgumentException::class.java) {
@@ -61,5 +73,22 @@ class BusinessGatewayTest {
     @Test fun refusesBlankBusinessTokenRatherThanFallingBackToDevHeaders() {
         val client = CatGatewayClient("https://gateway.example") { "" }
         assertThrows(IllegalArgumentException::class.java) { client.fetchRoute("me", "42") }
+    }
+
+    @Test fun carrierOnlyFromHostWithUtf8ByteLimitAndExplicitRemoval() {
+        val client = CatGatewayClient("https://gateway.example")
+        assertNull(client.telemetryCarrier)
+        val brand = "甲".repeat(16)
+        client.telemetryCarrier = " $brand "
+        assertEquals(brand,client.telemetryCarrier)
+        assertThrows(IllegalArgumentException::class.java) { client.telemetryCarrier = brand + "x" }
+        assertThrows(IllegalArgumentException::class.java) { client.telemetryCarrier = "a\nb" }
+        val call = com.keke.catrtc.CallQuality { 45L }
+        val body = JSONObject()
+        call.next(client.telemetryCarrier).write(body)
+        assertEquals(brand,body.getString("carrier"))
+        client.telemetryCarrier = null
+        call.next(client.telemetryCarrier).write(body)
+        assertFalse(body.has("carrier"))
     }
 }

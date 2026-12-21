@@ -54,4 +54,18 @@ class RoomRecoveryTest {
         assertFalse(RoomRecovery.matches(session, session.copy(provider = "agora")))
         assertFalse(RoomRecovery.matches(session, session.copy(encryptionKey = null, encryptionSalt = null)))
     }
+
+    @Test fun nodeMigrationRequiresFreshRouteAndSameAuthenticatedRoom() {
+        val old = session.copy(routeVersion=12, nodeId="node-a", region="west")
+        val next = old.copy(routeVersion=13, nodeId="node-b", region="east")
+        assertTrue(RoomRecovery.migration(old, next))
+        assertFalse(RoomRecovery.migration(old, next.copy(routeVersion=12)))
+        assertFalse(RoomRecovery.migration(old, next.copy(routeVersion=11)))
+        assertFalse(RoomRecovery.migration(old, next.copy(uid="someone")))
+        assertFalse(RoomRecovery.migration(old, next.copy(roomId="another")))
+        assertFalse(RoomRecovery.migration(old, next.copy(provider="agora")))
+        assertFalse(RoomRecovery.migration(old, next.copy(token="")))
+        assertFalse(RoomRecovery.migration(old, next.copy(encryptionKey=null,encryptionSalt=null)))
+        assertTrue(RoomRecovery.matches(old, old.copy(token="new")))
+    }
 }

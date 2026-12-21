@@ -30,6 +30,17 @@ data class CatMediaSample(
     val route: String?, val sampleRateHz: Int?, val network: String?,
     val decodedFrames: Long, val decodedLevel: Int?
 ) {
+    internal var callProgress: CallProgress? = null
+    val carrier: String? get() = callProgress?.carrier
+    val callId: String? get() = callProgress?.callId
+    val sampleSeq: Long? get() = callProgress?.sequence
+    val joinMs: Long? get() = callProgress?.joinMs
+    val firstAudioMs: Long? get() = callProgress?.firstAudioMs
+    val reconnectCount: Long? get() = callProgress?.reconnectCount
+
+    /** Subscriber jitterBufferEmittedCount delta for the same receivers as concealedSamples. */
+    var emittedSamples: Long? = null
+        internal set
     /** Pre-processing level for comparison with the actual uplink. Local diagnostics only. */
     var captureLevel: Int? = null
         internal set
@@ -90,6 +101,8 @@ data class CatMediaSample(
         internal set
 
     internal fun toJson() = JSONObject().apply {
+        callProgress?.write(this)
+        put("emitted_samples", emittedSamples)
         music?.let { m ->
             put("bgm_state", m.bgmState)
             put("bgm_playing", m.bgmState == "playing")
@@ -169,7 +182,7 @@ internal class RtpWindow {
     }
 }
 
-internal class PcmMeter {
+internal class PcmMeter(private val decoded: (() -> Unit)? = null) {
     data class Reading(val level: Int?, val rate: Int?, val frames: Long, val channels: Int? = null)
     private var measuredChannels: Int? = null
     private var rate: Int? = null
@@ -180,7 +193,8 @@ internal class PcmMeter {
         if (bits != 16 || channels < 1) return@AudioTrackSink
         val pcm = buffer.duplicate().order(ByteOrder.nativeOrder())
         val size = minOf(pcm.remaining() / 2, count * channels)
-        if (size == 0) return@AudioTrackSink
+        if (size < channels) return@AudioTrackSink
+        decoded?.invoke()
         var energy = 0.0
         repeat(size) {
             val x = pcm.short / 32768.0
@@ -241,6 +255,7 @@ internal class CatMediaStatistics(
     val mic = PcmMeter()
     var budget: AudioBudget? = null
     private val concealment = ConcealmentWindow()
+    private val emitted = ConcealmentWindow()
     private val receive = ReceiveWindow()
     private var lastRoute: Pair<Int?, Int?>? = null
     private val tx = RtpWindow()
@@ -327,10 +342,11 @@ internal class CatMediaStatistics(
             ?: report?.rttMs?.takeIf { state != null }
         val jitter = down.filter { it.type == "inbound-rtp" && it.audio() }.mapNotNull { ms(it.n("jitter")) }.maxOrNull()
             ?: feedback?.takeIf { state != null }?.let { ms(it.n("jitter")) }
-        val concealed = concealment.sample(down.filter { it.type == "inbound-rtp" && it.audio() }.associate {
-            it.id + "/" + it.members["ssrc"] to it.n("concealedSamples")?.toLong()
-        })
-        val timing = receive.sample(down.filter { it.type == "inbound-rtp" && it.audio() }.associate {
+        val receivers = down.filter { it.type == "inbound-rtp" && it.audio() }
+        fun counts(name: String) = receivers.associate { it.id + "/" + it.members["ssrc"] to it.n(name)?.toLong() }
+        val concealed = concealment.sample(counts("concealedSamples"))
+        val emittedSamples = emitted.sample(counts("jitterBufferEmittedCount"))
+        val timing = receive.sample(receivers.associate {
             it.id + "/" + it.members["ssrc"] to ReceiveWindow.Counters(
                 it.n("jitterBufferEmittedCount")?.toLong(), it.n("jitterBufferDelay")?.toDouble(),
                 it.n("jitterBufferTargetDelay")?.toDouble(), it.n("nackCount")?.toLong()
@@ -370,6 +386,7 @@ internal class CatMediaStatistics(
             connection(), decoded.frames, decoded.level).also {
             it.networkState = state
             it.concealedSamples = concealed
+            it.emittedSamples = emittedSamples
             it.jitterBufferMs = timing.bufferMs
             it.jitterTargetMs = timing.targetMs
             it.rxNackCount = timing.nacks

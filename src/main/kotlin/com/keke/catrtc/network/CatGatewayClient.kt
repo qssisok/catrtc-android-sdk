@@ -3,6 +3,7 @@
 
 package com.keke.catrtc.network
 
+import com.keke.catrtc.CallProgress
 import com.keke.catrtc.CatAudioProfile
 import com.keke.catrtc.CatDevice3APolicy
 import com.keke.catrtc.CatRtcSessionConfig
@@ -29,6 +30,15 @@ class CatGatewayClient @JvmOverloads constructor(
     private val baseUrl: String,
     private val businessToken: (() -> String)? = null
 ) {
+    /** Host-provided brand with user authorization. Set null to stop reporting. Never read from SIM or IP. */
+    @Volatile var telemetryCarrier: String? = null
+        set(value) {
+            val brand = value?.trim()?.takeIf(String::isNotEmpty)
+            require(brand == null || (brand.toByteArray(Charsets.UTF_8).size <= 48 &&
+                brand.none(Char::isISOControl))) { "Invalid carrier brand" }
+            field = brand
+        }
+
     private fun businessHeaders(uid: String, isHost: Boolean = false, seat: Boolean? = null): Map<String, String> {
         if (businessToken != null) {
             require(seat == null && !isHost) { "Development hints are disabled for business sessions" }
@@ -64,7 +74,8 @@ class CatGatewayClient @JvmOverloads constructor(
         preferSoundCard: Boolean = false,
         isHost: Boolean = false,
         // Honored only by an isolated development gateway. Production seats are server-side.
-        developmentSeat: Boolean? = null
+        developmentSeat: Boolean? = null,
+        preferredRegion: String? = null
     ): CatRtcSessionConfig {
         val body = JSONObject().apply {
             put("room_id", roomId)
@@ -74,6 +85,7 @@ class CatGatewayClient @JvmOverloads constructor(
             put("device_model", deviceModel)
             put("os_version", osVersion)
             put("prefer_sound_card", preferSoundCard)
+            preferredRegion?.trim()?.takeIf(String::isNotEmpty)?.let { put("preferred_region", it) }
         }
         val headers = businessHeaders(uid, isHost, developmentSeat)
         val respJson = request("${baseUrl.trimEnd('/')}/v2/rtc/token", body.toString(), headers)
@@ -118,15 +130,21 @@ class CatGatewayClient @JvmOverloads constructor(
         )
     }
 
-    internal fun reportTelemetry(session: CatRtcSessionConfig, event: String, sample: com.keke.catrtc.CatMediaSample?) {
+    internal fun reportTelemetry(
+        session: CatRtcSessionConfig, event: String, sample: com.keke.catrtc.CatMediaSample?,
+        progress: CallProgress? = sample?.callProgress
+    ): Boolean {
         val body = sample?.toJson() ?: JSONObject()
+        if (sample == null) progress?.write(body)
         body.put("room_id", session.roomId).put("uid", session.uid).put("event", event)
             .put("platform", "android").put("device_model", android.os.Build.MODEL)
             .put("os_version", android.os.Build.VERSION.RELEASE)
             .put("audio_profile", session.audioProfile.wireValue)
         val headers = mapOf("X-Keke-UID" to session.uid, "Authorization" to "Bearer " + session.token)
         val response = request(baseUrl.trimEnd('/') + "/v2/rtc/telemetry", body.toString(), headers)
-        check(JSONObject(response).optInt("code", -1) == 0) { "Telemetry rejected" }
+        val reply = JSONObject(response)
+        check(reply.optInt("code", -1) == 0) { "Telemetry rejected" }
+        return reply.optJSONObject("data")?.opt("rejoin_required") == true
     }
 
     private fun parseSessionData(d: JSONObject): CatRtcSessionConfig {
@@ -150,6 +168,8 @@ class CatGatewayClient @JvmOverloads constructor(
             agoraAppId = agoraCfg?.optString("app_id")?.takeIf { it.isNotEmpty() },
             audioProfile = profile,
             stereoSupported = catCfg?.opt("stereo_supported") == true,
+            region = (catCfg?.opt("region") as? String)?.takeIf(String::isNotBlank),
+            nodeId = (catCfg?.opt("node_id") as? String)?.takeIf(String::isNotBlank),
             encryptionKey = if (encEnabled) enc!!.getString("key").also { require(it.isNotBlank()) } else null,
             encryptionSalt = if (encEnabled) enc!!.getString("salt").also { require(it.isNotBlank()) } else null,
             device3APolicy = CatDevice3APolicy(
