@@ -395,6 +395,11 @@ internal class CatMediaStatistics(
             audio.activeRecordingConfigurations.singleOrNull()?.audioDevice
         }.getOrNull() else null
         val input = recorder?.type
+        // A route reset clears filter activity. Preserve the completed interval first,
+        // including when AudioRecord vanishes just after its final callback.
+        val filter = speech.echo
+        val activity = filter?.takeActivity()
+        val mono = speech.monoDenoiser?.takeActivity()
         val routeIdentity = recorder?.id to device?.id
         if (sending && lastRoute != null && lastRoute != routeIdentity) speech.resetPath()
         lastRoute = routeIdentity.takeIf { sending }
@@ -417,12 +422,9 @@ internal class CatMediaStatistics(
             it.playoutChannels = playedChannels
             playedChannels = null
             it.channelFallback = channelFallback(requested, initialFallback, it.music?.txChannels, cap.channels)
-            val filter = speech.echo
-            val activity = filter?.takeActivity()
-            val mono = speech.monoDenoiser?.takeActivity()
             val processedFrames = activity?.frames ?: 0
             if (filter?.echoEnabled == true) it.echoProcessedFrames = processedFrames
-            if (sending && media) {
+            if (sending && media && (!voiceSending || cap.frames > 0 || processedFrames > 0)) {
                 it.aecEnabled = if (filter == null) currentAec ?: sent.echo else it.echoProcessedFrames > 0
                 if (filter != null) it.nsEnabled = voiceSending && filter.nsEnabled && processedFrames > 0
                 val neuralFrames = (activity?.neuralFrames ?: 0) + (mono?.neuralFrames ?: 0)

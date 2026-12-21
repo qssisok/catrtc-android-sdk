@@ -960,7 +960,7 @@ internal class CatRoomTransport(
                 val budget = s.meters.budget
                 if (mic != null && budget != null && s.sending() && s.allowed()) {
                     snap.txTargetKbps = AudioSenderBudget.apply(mic, budget.kbps)
-                    if (snap.nsEnabled == null) snap.nsEnabled = !s.voiceMuted && mic.options.noiseSuppression
+                    if (snap.nsEnabled == null && (s.voiceMuted || snap.captureLevel != null)) snap.nsEnabled = !s.voiceMuted && mic.options.noiseSuppression
                 }
                 if (s.media) snap.continuity = s.continuity.take()
                 enqueue(s, "stats", snap)
