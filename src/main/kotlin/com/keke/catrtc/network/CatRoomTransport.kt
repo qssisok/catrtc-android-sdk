@@ -46,17 +46,14 @@ internal inline fun <T> syncRemoteSet(
 internal fun stereoMusicInput(media: Boolean, profile: CatAudioProfile, enabled: Boolean) =
     media && enabled && profile != CatAudioProfile.VOICE_CHAT
 
-// Set this once after LiveKit has loaded its prefixed WebRTC library, before
-// the first peer factory is constructed. Preserve LiveKit 2.32 default trials.
-private object RoomAudioRuntime {
-    private var ready = false
-    @Synchronized fun initialize(context: Context) {
-        if (ready) return
-        LiveKit.init(context)
-        val fec = if (LiveKit.enableFlexFec) "WebRTC-FlexFEC-03-Advertised/Enabled/WebRTC-FlexFEC-03/Enabled/" else ""
-        PeerConnectionFactory.initializeFieldTrials("WebRTC-IceHandshakeDtls/Enabled/" + fec +
-            "WebRTC-Audio-OpusDecodeStereoByDefault/Enabled/")
-        ready = true
+// LiveKit loads WebRTC once, but a full recovery releases the old peer
+// factory. Reinstall the decoder setting immediately before each new factory,
+// including backup endpoints. Keep the LiveKit 2.32 default trials intact.
+internal object RoomAudioRuntime {
+    @Synchronized fun <T> create(flexFec: Boolean, install: (String) -> Unit, factory: () -> T): T {
+        val fec = if (flexFec) "WebRTC-FlexFEC-03-Advertised/Enabled/WebRTC-FlexFEC-03/Enabled/" else ""
+        install("WebRTC-IceHandshakeDtls/Enabled/" + fec + "WebRTC-Audio-OpusDecodeStereoByDefault/Enabled/")
+        return factory()
     }
 }
 
@@ -260,7 +257,7 @@ internal class CatRoomTransport(
         s.configureInput(cfg)
         val meters = s.meters
         val speech = meters.speech
-        RoomAudioRuntime.initialize(context)
+        LiveKit.init(context)
         val encryption = cfg.encryptionKey?.let { key ->
             val salt = requireNotNull(cfg.encryptionSalt)
             require(key.isNotBlank() && salt.isNotBlank())
@@ -309,9 +306,11 @@ internal class CatRoomTransport(
             val network = context.getSystemService(ConnectivityManager::class.java)
             RoomRecovery(offline = { network?.activeNetwork == null })
         } else null
-        return LiveKit.create(context, RoomOptions(e2eeOptions = encryption, reconnectPolicy = recovery,
-            audioTrackCaptureDefaults = capture, audioTrackPublishDefaults = publish),
-            LiveKitOverrides(audioOptions = audio))
+        return RoomAudioRuntime.create(LiveKit.enableFlexFec, PeerConnectionFactory::initializeFieldTrials) {
+            LiveKit.create(context, RoomOptions(e2eeOptions = encryption, reconnectPolicy = recovery,
+                audioTrackCaptureDefaults = capture, audioTrackPublishDefaults = publish),
+                LiveKitOverrides(audioOptions = audio))
+        }
     }
 
     fun join(cfg: CatRtcSessionConfig, media: Boolean, callback: (Int) -> Unit) {

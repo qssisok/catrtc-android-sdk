@@ -13,6 +13,19 @@ class RoomRecoveryTest {
     private val session = CatRtcSessionConfig("catrtc", "123", "456", "token", "ws://example.com", null, null,
         encryptionKey = "test", encryptionSalt = "test")
 
+    @Test fun everyNewFactoryGetsStereoDecodeAfterReleaseOrFallback() {
+        var trials = ""
+        for (fec in listOf(false, false, true, true)) {
+            val result = RoomAudioRuntime.create(fec, { trials = it }) {
+                assertTrue("WebRTC-IceHandshakeDtls/Enabled/" in trials)
+                assertEquals(fec, "WebRTC-FlexFEC-03-Advertised/Enabled/WebRTC-FlexFEC-03/Enabled/" in trials)
+                "WebRTC-Audio-OpusDecodeStereoByDefault/Enabled/" in trials
+            }
+            assertTrue(result)
+            trials = ""
+        }
+    }
+
     @Test fun retainsNativePolicyWhileConnected() {
         val policy = RoomRecovery({ false })
         assertNotNull(policy.getNextRetryDelay(attempt))
