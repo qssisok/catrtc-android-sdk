@@ -17,10 +17,12 @@ import io.livekit.android.events.RoomEvent
 import io.livekit.android.events.collect
 import io.livekit.android.room.Room
 import io.livekit.android.room.participant.AudioTrackPublishDefaults
+import io.livekit.android.room.participant.AudioTrackPublishOptions
 import io.livekit.android.room.participant.RemoteParticipant
 import io.livekit.android.room.participant.ParticipantPermission
 import io.livekit.android.room.track.*
 import kotlinx.coroutines.*
+import livekit.org.webrtc.PeerConnectionFactory
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlin.math.roundToInt
@@ -40,6 +42,24 @@ internal inline fun <T> syncRemoteSet(
     return active()
 }
 
+/** Keep the ADM channel count and the published track name in agreement, including on reconnect. */
+internal fun stereoMusicInput(media: Boolean, profile: CatAudioProfile, enabled: Boolean) =
+    media && enabled && profile != CatAudioProfile.VOICE_CHAT
+
+// Set this once after LiveKit has loaded its prefixed WebRTC library, before
+// the first peer factory is constructed. Preserve LiveKit 2.32 default trials.
+private object RoomAudioRuntime {
+    private var ready = false
+    @Synchronized fun initialize(context: Context) {
+        if (ready) return
+        LiveKit.init(context)
+        val fec = if (LiveKit.enableFlexFec) "WebRTC-FlexFEC-03-Advertised/Enabled/WebRTC-FlexFEC-03/Enabled/" else ""
+        PeerConnectionFactory.initializeFieldTrials("WebRTC-IceHandshakeDtls/Enabled/" + fec +
+            "WebRTC-Audio-OpusDecodeStereoByDefault/Enabled/")
+        ready = true
+    }
+}
+
 /** Main-thread owner of one Room. A departed session cannot publish in a later room. */
 internal class CatRoomTransport(
     private val context: Context,
@@ -51,16 +71,97 @@ internal class CatRoomTransport(
     private val onRouteChanged: (CatRoomRoute) -> Unit
 ) {
     private val main = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private var current: Session? = null
+    @Volatile private var current: Session? = null
+    private var musicStereoEnabled = true
+
+    @Synchronized fun setMusicStereoEnabled(enabled: Boolean): Boolean {
+        if (current != null) return false
+        musicStereoEnabled = enabled
+        return true
+    }
+
     private var upload: Job? = null
     private data class BoundAudio(val uid: String, val meter: PcmMeter = PcmMeter())
 
     private inner class Session(var config: CatRtcSessionConfig, val media: Boolean) {
+        private val stereoPreferred = musicStereoEnabled
+        var stereoInput = false
+        fun configureInput(cfg: CatRtcSessionConfig) {
+            releaseEcho()
+            if (!media) return
+            val requested = stereoMusicInput(media, cfg.audioProfile, stereoPreferred)
+            meters.requested = if (requested) 2 else 1
+            stereoInput = requested && cfg.stereoSupported
+            if (stereoInput && cfg.audioProfile != CatAudioProfile.STUDIO_DIRECT &&
+                cfg.device3APolicy.aecMode != "off") {
+                val echo = if (cfg.device3APolicy.aecMode == "auto") StereoEcho.create() else null
+                if (echo != null) {
+                    meters.speech.echo = echo
+                    output.onPlayback = echo.local::offer
+                } else stereoInput = false
+            }
+            meters.initialFallback = when {
+                !requested || stereoInput -> null
+                !cfg.stereoSupported -> "server"
+                else -> "capture"
+            }
+        }
+        fun releaseEcho() {
+            output.onPlayback = null
+            meters.speech.echo?.close()
+            meters.speech.echo = null
+        }
+        fun hasEcho() = meters.speech.echo != null || mic?.options?.echoCancellation == true
         val job = SupervisorJob()
         val scope = CoroutineScope(job + Dispatchers.Main.immediate)
         val micLock = Mutex()
         val peers = mutableSetOf<String>()
-        var meters = CatMediaStatistics(context)
+        val output = StageOutput(context) { main.launch(Dispatchers.Main) { syncMusic(this@Session) } }
+        fun newMeters() = CatMediaStatistics(context, output.mixer.takeIf { media }) {
+            scope.launch(Dispatchers.Main) { configureSuppression() }
+        }
+        var meters = newMeters()
+
+        fun blockCapture() {
+            val source = room ?: return
+            source.setMicrophoneMute(true)
+        }
+        fun openCapture() {
+            val source = room ?: return
+            check(!voiceMuted && !masterMuted && allowed())
+            check(!media || config.audioProfile == CatAudioProfile.STUDIO_DIRECT ||
+                config.device3APolicy.aecMode == "off" || hasEcho())
+            source.setMicrophoneMute(false)
+        }
+
+        // For stereo, native microphone AEC runs before the mixer. WebRTC must
+        // not apply a second AEC or noise gate to the combined music and voice.
+        fun configureSuppression(stopping: Boolean = false): Boolean {
+            val track = mic ?: return false
+            if (!media || config.audioProfile == CatAudioProfile.STUDIO_DIRECT) return true
+            val mixing = !stopping && meters.speech.stereoInput && output.mixer.wantsPublish()
+            val ns = !mixing && config.device3APolicy.aiNsLevel > 0
+            val echo = meters.speech.echo == null && config.device3APolicy.aecMode != "off"
+            val next = track.options.copy(noiseSuppression = ns, echoCancellation = echo)
+            if (track.options != next) {
+                track.applyOptions(next).onFailure {
+                    Log.w("CatRTC", "software_suppression_update_failed")
+                }
+            }
+            return !echo || track.options.echoCancellation
+        }
+        var songId = 0L
+        var voiceMuted = true
+        var masterMuted = true
+        fun relinquish() {
+            ++songId
+            masterMuted = true
+            voiceMuted = true
+            wantsMic = false
+            output.mixer.stop()
+            output.ear(false)
+            output.mixer.gate(false, false)
+        }
         var recovering = false
         var recoveryNotBefore = 0L
         var observing: Job? = null
@@ -77,6 +178,9 @@ internal class CatRoomTransport(
         var focus: MediaFocus? = null
         var routeQuery: Job? = null
         fun detachMic() {
+            configureSuppression(stopping = true)
+            if (media) mic?.setAudioBufferCallback(null)
+            meters.speech.raw.take()
             meters.speech.stop()
             mic?.removeSink(meters.speech.input)
             mic?.removeSink(meters.mic.sink)
@@ -153,8 +257,10 @@ internal class CatRoomTransport(
 
     private fun makeRoom(cfg: CatRtcSessionConfig, s: Session): Room {
         val media = s.media
-        val speech = s.meters.speech
-        LiveKit.init(context)
+        s.configureInput(cfg)
+        val meters = s.meters
+        val speech = meters.speech
+        RoomAudioRuntime.initialize(context)
         val encryption = cfg.encryptionKey?.let { key ->
             val salt = requireNotNull(cfg.encryptionSalt)
             require(key.isNotBlank() && salt.isNotBlank())
@@ -165,7 +271,7 @@ internal class CatRoomTransport(
         val direct = cfg.audioProfile == CatAudioProfile.STUDIO_DIRECT
         val voice = cfg.audioProfile == CatAudioProfile.VOICE_CHAT
         val capture = LocalAudioTrackOptions(
-            echoCancellation = !direct && cfg.device3APolicy.aecMode != "off",
+            echoCancellation = !direct && speech.echo == null && cfg.device3APolicy.aecMode != "off",
             noiseSuppression = !direct && cfg.device3APolicy.aiNsLevel > 0,
             autoGainControl = voice, highPassFilter = voice, typingNoiseDetection = false
         )
@@ -177,7 +283,7 @@ internal class CatRoomTransport(
             audioOutputType = AudioType.MediaAudioType(),
             audioProcessorOptions = AudioProcessorOptions(
                 capturePostProcessor = speech.post,
-                renderPreProcessor = if (capture.echoCancellation) speech.render else null
+                renderPreProcessor = if (capture.echoCancellation || speech.echo != null) speech.render else null
             ),
             audioHandler = MediaFocus(context) { source, change ->
                 main.launch(Dispatchers.Main) {
@@ -189,6 +295,11 @@ internal class CatRoomTransport(
             javaAudioDeviceModuleCustomizer = {
                 // Some devices report a narrowband native default even for USAGE_MEDIA.
                 it.setSampleRate(48_000)
+                    .setUseStereoOutput(!voice)
+                    .setUseStereoInput(s.stereoInput)
+                    .setPlaybackSamplesReadyCallback { frame ->
+                        meters.playback(frame.audioFormat, frame.sampleRate, frame.channelCount, frame.data)
+                    }
                     .setAudioSource(MediaRecorder.AudioSource.MIC)
                     .setUseHardwareAcousticEchoCanceler(false)
                     .setUseHardwareNoiseSuppressor(false)
@@ -212,8 +323,9 @@ internal class CatRoomTransport(
                 return@launch
             }
             val start = SystemClock.elapsedRealtime()
-            val session = Session(cfg, media)
-            current = session
+            val session = synchronized(this@CatRoomTransport) {
+                Session(cfg, media).also { current = it }
+            }
             session.scope.launch connect@{
                 for (endpoint in listOfNotNull(cfg.wsUrl, cfg.backupWsUrl).distinct().filter { it.isNotBlank() }) {
                     try {
@@ -319,11 +431,15 @@ internal class CatRoomTransport(
         s.observing?.cancel()
         s.measuring?.cancel()
         s.room = null
+        s.output.ear(false)
+        s.output.mixer.gate(false, false)
+        s.output.mixer.interrupt(true)
         s.detachMic()
         s.remoteTracks.keys.toList().forEach(s::unsubscribe)
         s.focus = null
         old.release()
-        s.meters = CatMediaStatistics(context)
+        s.releaseEcho()
+        s.meters = s.newMeters()
         s.scope.launch {
             val network = context.getSystemService(ConnectivityManager::class.java)
             var phase = "network"
@@ -357,10 +473,11 @@ internal class CatRoomTransport(
             observe(s, room)
             if (!s.allowed()) {
                 s.role = CatRole.AUDIENCE
-                s.wantsMic = false
+                s.relinquish()
             }
+            s.output.mixer.interrupt(s.playback.interrupted)
             if (!s.syncRemotes(room)) return@launch
-            if (RoomRecovery.resumeMic(s.role, s.wantsMic, s.allowed())) mute(false)
+            if (RoomRecovery.resumeMic(s.role, s.wantsMic, s.allowed())) publish(s)
             Log.i("CatRTC", "room_recovered")
         }
     }
@@ -380,6 +497,7 @@ internal class CatRoomTransport(
             }
             is RoomEvent.TrackPublished -> if (e.participant === room.localParticipant) reconcileMic(s)
             is RoomEvent.Reconnected -> {
+                if (s.voiceMuted) s.blockCapture()
                 reconcileMic(s)
                 s.syncRemotes(room)
             }
@@ -430,9 +548,12 @@ internal class CatRoomTransport(
     private fun stop(s: Session, unpublish: Boolean, done: (Boolean) -> Unit = {}) {
         ++s.intent
         s.wantsMic = false
+        if (unpublish) s.relinquish()
+        s.output.ear(false)
+        s.output.mixer.gate(false, false)
         s.meters.speech.stop()
         if (s.recovering) { done(true); return }
-        s.room?.setMicrophoneMute(true)
+        s.blockCapture()
         s.scope.launch {
             val ok = try {
                 s.micLock.withLock {
@@ -455,10 +576,130 @@ internal class CatRoomTransport(
         }
     }
 
+    private fun musicSession(): Session? = current?.takeIf { it.ready && it.media }
+
+    private fun syncMusic(s: Session) {
+        s.configureSuppression()
+        if (!s.voiceMuted || s.masterMuted || current !== s || s.role != CatRole.BROADCASTER) return
+        if (s.output.mixer.wantsPublish() && s.allowed()) {
+            if (!s.wantsMic) publish(s)
+        } else if (s.wantsMic) stop(s, false)
+    }
+
+    fun music(path: String, count: Int, callback: ((Int) -> Unit)?) {
+        main.launch {
+            val s = musicSession()
+            if (s == null) {
+                callback?.invoke(CatErrorCode.ENGINE_UNINITIALIZED)
+                return@launch
+            }
+            if (!s.allowed() || s.role != CatRole.BROADCASTER) {
+                callback?.invoke(CatErrorCode.PUBLISH_UNAUTHORIZED)
+                return@launch
+            }
+            val id = ++s.songId
+            val song = withContext(Dispatchers.IO) {
+                try { PcmSong.read(path) } catch (_: Exception) { null }
+            }
+            val result = when {
+                current !== s || s.songId != id -> CatErrorCode.ENGINE_UNINITIALIZED
+                !s.allowed() || s.role != CatRole.BROADCASTER -> CatErrorCode.PUBLISH_UNAUTHORIZED
+                song == null -> CatErrorCode.UNSUPPORTED
+                else -> {
+                    s.output.flush()
+                    s.output.mixer.start(song, count)
+                    s.output.start()
+                    syncMusic(s)
+                    CatErrorCode.OK
+                }
+            }
+            callback?.invoke(result)
+        }
+    }
+
+    fun pause(paused: Boolean) {
+        main.launch {
+            musicSession()?.let { s ->
+                s.output.mixer.pause(paused)
+                s.output.flush()
+                syncMusic(s)
+            }
+        }
+    }
+
+    fun stopMusic() {
+        main.launch {
+            musicSession()?.let { s ->
+                ++s.songId
+                s.output.mixer.stop()
+                s.output.flush()
+                syncMusic(s)
+            }
+        }
+    }
+
+    fun musicVolume(volume: Int, publish: Boolean) {
+        main.launch {
+            musicSession()?.let { s ->
+                if (publish) {
+                    s.output.mixer.publish(volume)
+                    syncMusic(s)
+                } else {
+                    s.output.mixer.playout(volume)
+                    s.output.flush()
+                }
+            }
+        }
+    }
+    fun position() = musicSession()?.output?.mixer?.position() ?: 0
+    fun seek(ms: Int) {
+        main.launch {
+            musicSession()?.output?.let { it.mixer.seek(ms); it.flush() }
+        }
+    }
+    fun voiceEffect(value: CatVoiceEffect) { musicSession()?.output?.mixer?.effect(value) }
+    fun reverb(value: CatReverb) { musicSession()?.output?.mixer?.reverb(value) }
+    fun earVolume(volume: Int) { musicSession()?.output?.mixer?.monitorVolume(volume) }
+    fun ear(value: Boolean): Boolean {
+        val s = musicSession() ?: return false
+        if (value && (!s.sending() || s.voiceMuted || !s.allowed() || s.playback.interrupted)) return false
+        return s.output.ear(value)
+    }
+
+    fun muteVoice(mute: Boolean): Int {
+        val s = current?.takeIf { it.ready } ?: return CatErrorCode.ENGINE_UNINITIALIZED
+        if (s.masterMuted || s.role != CatRole.BROADCASTER || !s.allowed()) return CatErrorCode.PUBLISH_UNAUTHORIZED
+        main.launch {
+            if (current !== s || s.masterMuted || !s.allowed()) return@launch
+            if (!s.media || !mute) { mute(mute); return@launch }
+            s.voiceMuted = true
+            s.blockCapture()
+            s.output.ear(false)
+            s.output.mixer.gate(s.sending(), false)
+            s.meters.speech.stop()
+            if (!s.masterMuted && s.output.mixer.wantsPublish()) syncMusic(s)
+            else stop(s, false)
+        }
+        return CatErrorCode.OK
+    }
+
     fun mute(muted: Boolean) {
         main.launch {
             val s = current?.takeIf { it.ready } ?: return@launch
-            if (muted) { stop(s, false); return@launch }
+            if (muted) {
+                s.voiceMuted = true
+                s.masterMuted = true
+                stop(s, false)
+            } else if (s.role == CatRole.BROADCASTER) {
+                s.masterMuted = false
+                s.voiceMuted = false
+                publish(s)
+            }
+        }
+    }
+
+    private fun publish(s: Session) {
+        main.launch {
             if (s.role != CatRole.BROADCASTER) return@launch
             if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                 listener()?.onConnectionFatalError(CatErrorCode.MIC_PERMISSION_DENIED, "record_audio_denied")
@@ -480,8 +721,28 @@ internal class CatRoomTransport(
                     }
                     try {
                         s.wantsMic = true
-                        room.setMicrophoneMute(false)
-                        check(withTimeout(10000) { local.setMicrophoneEnabled(true) })
+                        // A replacement or republished track stays hard muted
+                        // until the current authorization and AEC state are checked.
+                        s.blockCapture()
+                        check(withTimeout(10000) {
+                            if (!s.stereoInput ||
+                                local.getTrackPublication(Track.Source.MICROPHONE) != null) {
+                                local.setMicrophoneEnabled(true)
+                            } else {
+                                val track = local.getOrCreateDefaultAudioTrack()
+                                try {
+                                    track.prewarm()
+                                    track.start()
+                                    val options = AudioTrackPublishOptions("catrtc-music-stereo", room.audioTrackPublishDefaults)
+                                    local.publishAudioTrack(track, options)
+                                } finally {
+                                    if (local.getTrackPublication(Track.Source.MICROPHONE)?.track !== track) {
+                                        track.stop()
+                                        track.stopPrewarm()
+                                    }
+                                }
+                            }
+                        })
                         if (!valid() || !s.allowed()) {
                             local.setMicrophoneEnabled(false)
                             return@withLock
@@ -490,12 +751,19 @@ internal class CatRoomTransport(
                         if (s.mic !== mic) {
                             s.detachMic()
                             s.mic = mic
-                            if (s.media) {
-                                s.meters.speech.start(mic.options.echoCancellation)
-                                if (mic.options.echoCancellation) mic.addSink(s.meters.speech.input)
-                            }
+                            if (s.media) mic.setAudioBufferCallback(s.meters.speech.capture)
+                            if (s.media && mic.options.echoCancellation) mic.addSink(s.meters.speech.input)
                             mic.addSink(s.meters.mic.sink)
                         }
+                        if (s.media) {
+                            if (s.voiceMuted) s.output.mixer.gate(true, false)
+                            check(s.configureSuppression())
+                            if (!s.voiceMuted) {
+                                s.meters.speech.start(mic.options.echoCancellation)
+                                s.output.mixer.gate(true, true)
+                            }
+                        }
+                        if (!s.voiceMuted) s.openCapture()
                     } catch (e: Exception) {
                         if (isActive && valid()) {
                             stop(s, true)
@@ -532,13 +800,14 @@ internal class CatRoomTransport(
             return
         }
         s.playback.interrupted = lost
+        s.output.mixer.interrupt(lost)
         s.applyPlayback()
         if (lost && s.ready) {
             val resume = change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT && s.wantsMic
             stop(s, false)
             s.wantsMic = resume
         } else if (!lost && RoomRecovery.resumeMic(s.role, s.wantsMic, s.allowed())) {
-            mute(false)
+            publish(s)
         }
         if (current === s) onInterruption(lost)
     }
@@ -570,9 +839,10 @@ internal class CatRoomTransport(
                 p.trackPublications.values.any { it.track is RemoteAudioTrack && it.subscribed && !it.muted }
             }
             val ticket = s.intent
-            val snap = s.meters.sample(room, s.role, s.sending(), listening, s.media, s::incoming, s.playback)
+            val snap = s.meters.sample(room, s.role, s.sending(), listening, s.media, s::incoming, s.playback,
+                s.sending() && !s.voiceMuted, s.mic?.options?.echoCancellation)
             if (current === s && s.room === room && ticket == s.intent && snap.role == s.role &&
-                snap.muted == !s.sending()) {
+                snap.muted == (!s.sending() || s.voiceMuted)) {
                 enqueue(s.config, "stats", snap)
                 onSample(snap)
                 for (remote in snap.remoteAudio) {
@@ -597,10 +867,12 @@ internal class CatRoomTransport(
         if (current !== s) return
         current = null
         s.job.cancel()
+        s.output.close()
         s.detachMic()
         s.remoteTracks.keys.toList().forEach(s::unsubscribe)
         s.focus = null
         s.room?.release()
+        s.releaseEcho()
         s.room = null
         if (s.ready) enqueue(s.config, "leave", null)
         s.ready = false

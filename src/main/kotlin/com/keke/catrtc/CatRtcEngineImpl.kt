@@ -245,7 +245,7 @@ class CatRtcEngineImpl(
     }
 
     override fun setMuteLocalMicIgnoreMusic(mute: Boolean): Int {
-        online?.let { it.mute(mute); return CatErrorCode.OK }
+        online?.let { return it.muteVoice(mute) }
         if (!isJoined) return CatErrorCode.ENGINE_UNINITIALIZED
         isMicMuted = mute
         oboeBridge.setMicMuted(mute)
@@ -295,7 +295,7 @@ class CatRtcEngineImpl(
     }
 
     override fun playBackgroundMusic(urlOrPath: String, loopCount: Int, callback: ((Int) -> Unit)?) {
-        if (online != null) { callback?.invoke(CatErrorCode.UNSUPPORTED); return }
+        online?.let { it.music(urlOrPath, loopCount, callback); return }
         if (!isJoined) {
             callback?.invoke(CatErrorCode.ENGINE_UNINITIALIZED)
             return
@@ -309,35 +309,45 @@ class CatRtcEngineImpl(
     }
 
     override fun pauseAudioMixing() {
+        online?.let { it.pause(true); return }
         if (isJoined) bgmPlayer.pause()
     }
 
     override fun resumeAudioMixing() {
+        online?.let { it.pause(false); return }
         if (isJoined && currentRole == CatRole.BROADCASTER) bgmPlayer.resume()
     }
 
     override fun stopAudioMixing() {
-        if (online != null) return
+        online?.let { it.stopMusic(); return }
         bgmPlayer.stop()
     }
 
     override fun adjustAudioMixingPlayoutVolume(volume: Int) {
-        if (online != null) return
+        online?.let { it.musicVolume(volume, false); return }
         bgmPlayoutVol = volume.coerceIn(0, 100)
         oboeBridge.setBgmVolumes(bgmPlayoutVol, bgmPublishVol)
     }
 
     override fun adjustAudioMixingPublishVolume(volume: Int) {
-        if (online != null) return
+        online?.let { it.musicVolume(volume, true); return }
         bgmPublishVol = volume.coerceIn(0, 100)
         oboeBridge.setBgmVolumes(bgmPlayoutVol, bgmPublishVol)
     }
 
-    override fun getAudioMixingCurrentPositionMs(): Int = if (online == null) bgmPlayer.getPositionMs() else 0
+    override fun getAudioMixingCurrentPositionMs(): Int = online?.position() ?: bgmPlayer.getPositionMs()
 
     override fun setAudioMixingPositionMs(positionMs: Int) {
+        online?.let { it.seek(positionMs); return }
         if (isJoined) bgmPlayer.seekToMs(positionMs)
     }
+
+    /** Before joinRoomAudio only. Disable stereo capture to mix music after AEC. Playout stays stereo. */
+    fun setMusicStereoEnabled(enabled: Boolean): Boolean = online?.setMusicStereoEnabled(enabled) ?: false
+    fun setVoiceEffect(effect: CatVoiceEffect) { online?.voiceEffect(effect) }
+    fun setReverb(reverb: CatReverb) { online?.reverb(reverb) }
+    fun enableInEarMonitoring(enable: Boolean): Boolean = online?.ear(enable) ?: false
+    fun setInEarMonitoringVolume(volume: Int) { online?.earVolume(volume) }
 
     override fun playEffect(key: String, filePath: String, loops: Int, volume: Int): Boolean {
         if (!isJoined || key.isBlank() || filePath.isBlank()) return false

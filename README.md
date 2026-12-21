@@ -1,6 +1,6 @@
 # CatRTC Android SDK
 
-**1.1.0 · Android 8.0+ · arm64-v8a / armeabi-v7a · JDK 17**
+**1.2.0 · Android 8.0+ · arm64-v8a / armeabi-v7a · JDK 17**
 
 用两个不同的 UID 加入同一语聊房，即可在 Android、iOS 和 Windows 之间收发语音。上麦后由用户控制麦克风，下麦后继续收听。网关与 SFU 由接入方部署。
 
@@ -19,7 +19,7 @@ maven {
 }
 ~~~
 
-在应用模块的 build.gradle.kts 中合并以下配置。示例使用 AGP 8.5.2、Kotlin 1.9.24 和 JDK 17。开启 AndroidX，compileSdk 至少为 34，minSdk 至少为 26。Maven 会解析 LiveKit Android 2.32.0、WebRTC、Oboe、OkHttp 和协程等依赖。单独复制 AAR 时需自行补齐。
+在应用模块的 build.gradle.kts 中合并以下配置。示例使用 AGP 8.5.2、Kotlin 1.9.24 和 JDK 17。开启 AndroidX，compileSdk 至少为 34，minSdk 至少为 26。Maven 会解析 LiveKit Android 2.32.0、WebRTC 150.7871.10、Oboe 1.9.3、OkHttp 和协程等依赖。单独复制 AAR 时需自行补齐。
 
 ~~~kotlin
 android {
@@ -31,17 +31,17 @@ android {
 }
 
 dependencies {
-    implementation("com.keke.catrtc:catrtc-android-sdk:1.1.0")
+    implementation("com.keke.catrtc:catrtc-android-sdk:1.2.0")
 }
 ~~~
 
-需要本地源时，从 [Android 发行页](https://github.com/qssisok/catrtc-android-sdk/releases/tag/v1.1.0) 下载 `catrtc-maven.zip`，按 SHA256SUMS 校验并解压至项目根目录的 catrtc-maven 文件夹。将第一个仓库的 URL 表达式替换为 `uri(rootDir.resolve("catrtc-maven"))`。第三方依赖仍从 Google Maven、Maven Central 和上述 JitPack 源获取。
+需要本地源时，从 [Android 发行页](https://github.com/qssisok/catrtc-android-sdk/releases/tag/v1.2.0) 下载 `catrtc-maven.zip`，按 SHA256SUMS 校验并解压至项目根目录的 catrtc-maven 文件夹。将第一个仓库的 URL 表达式替换为 `uri(rootDir.resolve("catrtc-maven"))`。第三方依赖仍从 Google Maven、Maven Central 和上述 JitPack 源获取。
 
 ## 语聊房接入
 
 1. 使用经业务层认证的 HTTPS 网关。服务端校验身份、房间和麦位，覆盖客户端提交的身份提示，生产环境禁用开发麦位功能。不要在应用内保存服务端密钥。
 2. 用 `CatGatewayClient("https://rtc.example.com") { ticketStore.currentTicket() }` 获取网关实例。由业务服务完成登录和房间准入校验，再向客户端签发短期业务票据。闭包每次返回当前房间的有效票据原文，不带 Bearer 前缀。取票、复网、查询路由与降级上报都会重新调用。业务凭证过期时请刷新，开发用的麦位提示与生产票据不能混用。遥测只使用 RTC 会话凭证。
-3. 在后台线程调用 `gateway.fetchTokenSession(uid, roomId)`。以返回的房间、账号、服务商和路由版本为准，其他服务商的会话应交给对应引擎。
+3. 在后台线程调用 `gateway.fetchTokenSession(uid, roomId)`。以返回的房间、账号、服务商、声道能力和路由版本为准，其他服务商的会话应交给对应引擎。
 4. 创建 RoomAudio，传入同一网关客户端、CatRtcEventListener 实现和采样处理函数。调用 join，收到 0 后以听众身份收听。避免在回调中做阻塞操作。
 5. 用户点击上麦后，申请 RECORD_AUDIO 运行时权限。Android 12 及以上访问蓝牙设备信息时申请 BLUETOOTH_CONNECT。等待业务服务确认 SFU 已授权，再调用 takeSeat。主播默认可以保持闭麦，由用户主动开麦。
 6. 闭麦调用 mute(true)，恢复时传 false。下麦立即停止本地发布，并让业务服务收回发布权限。退出页面或切换房间前调用 leave，等回调完成后再入房。
@@ -63,6 +63,8 @@ class RoomAudio(
         setEventListener(listener)
         onMediaSample = sample
     }
+
+    val music = MusicControls(rtc)
 
     fun join(config: CatRtcSessionConfig, result: (Int) -> Unit) {
         require(config.provider == "catrtc")
@@ -96,6 +98,58 @@ class RoomAudio(
 }
 ~~~
 
+## 1.2.0 娱乐音频
+
+从 1.1.0 升级时，请同步更新依赖并重新编译宿主和使用会话配置、远端采样的模块。优先使用网关返回的完整会话配置，自建配置时保留 `stereoSupported`。房间音乐控制和入房使用同一个 `CatRtcEngineImpl` 实例。音乐混音仅供 `joinRoomAudio` 房间使用。
+
+**如何选择声道**　语音档请求单声道，音乐和声卡档默认请求立体声。仅当会话明确返回 `stereo_supported=true` 时尝试双声道发布。需要限制上行带宽时，在 `joinRoomAudio` 前调用 `setMusicStereoEnabled(false)`。伴奏左右等权合成单声道，音乐档仍保留立体声接收和本地立体声伴奏。设置对同一引擎的后续进房及重连持续生效，离房后传 `true` 可恢复。已在房间内调用返回 `false`，不会重启录音。
+
+上麦、等待授权并开麦后再开始播放。以下示例在主线程调用，传入本机私有目录的 PCM16 WAV 文件路径。支持单声道或双声道、8 至 48 kHz，建议使用 48 kHz。SDK 在后台读入音频数据，单曲 PCM 上限 64 MiB，使用低内存设备时建议缩短音源。负数循环播放，0 和 1 都播放一次。加载失败返回 -4，未授权返回 -5。返回 0 表示文件加载成功，发布与解码需另看采样。
+
+~~~kotlin
+class MusicControls(private val rtc: CatRtcEngineImpl) {
+    fun beforeJoin(stereo: Boolean = true): Boolean = rtc.setMusicStereoEnabled(stereo)
+
+    fun start(wavPath: String, done: (Int) -> Unit) {
+        rtc.adjustAudioMixingPlayoutVolume(65)
+        rtc.adjustAudioMixingPublishVolume(80)
+        rtc.setVoiceEffect(CatVoiceEffect.BRIGHT)
+        rtc.setReverb(CatReverb.ROOM)
+        rtc.playBackgroundMusic(wavPath, 1, done)
+    }
+
+    fun monitor(enabled: Boolean): Boolean {
+        rtc.setInEarMonitoringVolume(35)
+        return rtc.enableInEarMonitoring(enabled)
+    }
+
+    fun muteVocal(muted: Boolean) = rtc.setMuteLocalMicIgnoreMusic(muted)
+    fun pause() = rtc.pauseAudioMixing()
+    fun resume() = rtc.resumeAudioMixing()
+    fun seek(ms: Int) = rtc.setAudioMixingPositionMs(ms)
+    fun position() = rtc.getAudioMixingCurrentPositionMs()
+
+    fun reset() {
+        rtc.stopAudioMixing()
+        rtc.enableInEarMonitoring(false)
+        rtc.setVoiceEffect(CatVoiceEffect.ORIGINAL)
+        rtc.setReverb(CatReverb.OFF)
+    }
+}
+~~~
+
+- 本地和推流音量独立调整，范围均为 0 至 100。仅闭人声时，麦克风样本与混响尾音被屏蔽，已授权的伴奏仍可发布。单轨混音依赖 Android 录音时钟，系统仍可能显示录音指示。调用 `setMuteLocalAudioStream(true)` 禁止整个上行，本地伴奏继续。此时仅恢复人声会返回 -5，须由用户显式恢复整个上行。下麦、失去发布权或离房停止伴奏和耳返。
+- 变声可选 ORIGINAL、BRIGHT、DEEP，混响可选 OFF、ROOM、HALL。耳返默认关闭，只播放本机处理后的人声。仅确认有线耳机或 USB 耳机为媒体输出时允许开启。无法确认路由返回 false。Android 12 及以前需要在本机伴奏播放期间确认路由。外放、蓝牙和普通 USB 音箱均不启用耳返。
+- `onMediaSample` 的 `music` 包含伴奏状态、进度、两个音量、实际混入发布轨的标记、耳返和音效及实际送编码的 PCM 声道数。仅闭人声时 `muted` 为 true，人声电平缺省。对端解码结果通过接收端 `onRemoteAudioSample` 核对。声道数缺省表示当期没有可用帧。
+### 声道、回声与监控
+
+1. 上行、下行和播放端点分别测量。`requestedChannels` 表示本地请求，`music?.txChannels` 是实际送编码的 PCM 声道数，`remoteAudio[i].rxChannels` 来自对应远端的解码回调，`playoutChannels` 来自 AudioTrack 的实际播放回调。缺省表示当期没有有效测量。两个声道也可能承载完全相同的样本，核验时应让源文件左右声道播放不同频率，并在对端分别测量两种频率的左右能量。
+2. 兼容 SFU 须在发布和更新名为 `catrtc-music-stereo` 的麦克风音轨时保留双声道设置。请求双声道但只能使用单声道时检查 `channelFallback`。旧网关缺少能力或明确不支持时为 `server`，设备、处理链或强制回声策略不支持时为 `capture`，双声道采集后实际协商为单声道时为 `negotiation`。用户主动选择单声道不算降级。采集链不可用时保留 WebRTC 单声道回声消除。重新建连会按新会话重新判断。
+3. 音乐档使用自动回声策略且双声道可用时，独立原生滤波器先处理麦克风，再混入左右伴奏。回声参考取自 WebRTC 实际播放 PCM 和已写入本地播放器的 PCM。不会在混合后的总线上重复做回声消除，混入音乐期间也不会对整个音乐总线降噪。单声道路径继续使用 WebRTC 处理人声，随后混入伴奏。声卡直通和服务端明确关闭回声消除时不启用该处理。
+4. `captureLevel` 测量原始录音。双声道下 `audioLevel` 测量回声处理、变声和混响后的人声，不包含伴奏。独立原生路径的 `echoProcessedFrames` 是本周期通过滤波器的采样帧数，仅供本机诊断。麦克风单独静音时仍可处理被清零的采集帧。不能从框架音轨自身的回声开关推断整条链路的状态。
+5. WebRTC 的 Opus 立体声解码开关是进程级设置。此版在首次建房前通过 `initializeFieldTrials` 启用 `WebRTC-Audio-OpusDecodeStereoByDefault`，保留所依赖 LiveKit 的默认选项。该入口已被 WebRTC 标记弃用。宿主若自行配置同一 WebRTC 库，或升级 LiveKit，请复测解码和实际播放的左右分离。
+6. 原生滤波器使用 [SpeexDSP 1.2.1](https://www.speex.org/downloads/) 的多通道回声消除模块。[许可](src/main/cpp/speexdsp/COPYING)随源码及 AAR 内的 `assets/catrtc-speexdsp-LICENSE.txt` 分发。支持 arm64-v8a、armeabi-v7a。开发机运行 `sh src/test/cpp/run.sh` 可检查合成延迟回声与双讲人声，仍需在目标设备上实测外放。
+
 ## 1.1.0 接入与升级
 
 升级时请重新编译宿主及使用会话类型的模块。会话新增 `routeVersion`。提供网关后，语聊房每 10 秒复核一次服务端路由，退房后自动停止。收到切换通知或应用返回前台时调用 `refreshRoomRoute()` 立即复核。也可以在后台调用 `gateway.fetchRoute(uid, roomId)` 独立查询。当收到服务商变化的更新版本时，SDK 关闭旧媒体并回调 `onRoomRouteChanged`。宿主应重新取同房同账号的最新票据，交给目标引擎或 `CatRtcDualEngineRouter.hotSwitchProvider`。调用 `reportFallback` 时附上当前 `routeVersion`。请求超时、单人断网和客户端错误不触发自行换引擎。媒体重连时只查询当前授权，重连后遵循最新开闭麦选择。
@@ -125,8 +179,8 @@ class RoomAudio(
 1. 先看业务麦位、发言权限和 muted。闭麦、下麦或权限被收回时不会补偿或自动开麦。完整重连后 SDK 会再次核对本地开麦意图。
 2. 在语聊房开麦时，对比同一秒的 captureLevel 与 audioLevel。前者取自采集回调，后者从 1.0.1 起取自音频处理后、编码前的电平，取值 0 至 100。两者都低时先查麦克风、系统权限和是否有其他应用占用。空值表示没有测量。
 3. 如果采集有声、处理后接近零，记录远端播放内容、路由、aecEnabled、echoRecoveryCount，结合对端 decodedLevel 和 decodedFrames 定位。持续强纯音或 10 毫秒重复波形可能让软件回声消除过度压制近端语音。1.0.1 在 48 kHz 单声道、参考稳定且连续过度抑制时，去除周期性分量后补偿近端信号。回声消除保持开启，正常帧不修改。建议在目标设备复核音乐、移动外放与轻声双讲。
-4. 水晶球按 UID 核对 audio_level、aec_enabled、码率、路由、麦位与静音状态。aecEnabled 表示采集轨的回声消除配置，不能用来估算衰减量。自 1.1.0 起，水晶球按实际采样上报 capture_level 和 remote_audio（最多 64 人）。renderLevel 与 renderFrames 是本机 WebRTC 混音参考，空值表示没有测量，不能代表实际扬声器声压。每周期补偿的 10 毫秒帧数 echoRecoveryCount 仅供本地诊断。新增诊断值不参与 Kotlin 数据类的 copy 和相等性比较，持久化时请单独提取。
+4. 水晶球按 UID 核对 audio_level、aec_enabled、码率、路由、麦位与静音状态。aecEnabled 在独立回声路径表示本周期确实处理过采集帧，在 WebRTC 路径表示采集轨的回声消除配置，不能用来估算衰减量。自 1.1.0 起，水晶球按实际采样上报 capture_level 和 remote_audio（最多 64 人）。renderLevel 与 renderFrames 是本机 WebRTC 混音参考，空值表示没有测量，不能代表实际扬声器声压。每周期补偿的 10 毫秒帧数 echoRecoveryCount 仅供本地诊断。新增诊断值不参与 Kotlin 数据类的 copy 和相等性比较，持久化时请单独提取。
 
-**跨端验证范围**　Android 15 模拟器和 iPhone 真机在独立测试房完成了媒体路由、麦位控制、静音、加密收发和监控核对。模拟器的虚拟麦克风在长时间采集时曾返回全零样本，独立 AudioRecord 应用中也能复现。连续双向测试使用测试应用在安卓录音回调叠加的已知语音，正式包不带测试音。请在目标真机上复核长时采集、外放回声和听感。
+**跨端验证范围**　Android 15 模拟器和 iPhone 真机在独立测试房完成了媒体路由、麦位控制、静音、加密收发和监控核对。1.2.0 在模拟器与 Windows 同一 .NET 媒体核心之间用左右不同频率的伴奏核对了双向声道分离，并在模拟器端核对了最终 AudioTrack 播放回调。模拟器的虚拟麦克风在长时间采集时曾返回全零样本，独立 AudioRecord 应用中也能复现。连续双向测试使用测试应用在安卓录音回调叠加的已知语音，正式包不带测试音。请在目标真机上复核长时采集、外放回声和听感。
 
 [三端指南](https://qssisok.github.io/catrtc-ios-sdk/) · [提交问题](https://github.com/qssisok/catrtc-android-sdk/issues)

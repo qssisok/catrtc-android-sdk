@@ -149,6 +149,7 @@ class CatGatewayClient @JvmOverloads constructor(
             backupWsUrl = catCfg?.optString("backup_ws_url")?.takeIf { it.isNotEmpty() },
             agoraAppId = agoraCfg?.optString("app_id")?.takeIf { it.isNotEmpty() },
             audioProfile = profile,
+            stereoSupported = catCfg?.opt("stereo_supported") == true,
             encryptionKey = if (encEnabled) enc!!.getString("key").also { require(it.isNotBlank()) } else null,
             encryptionSalt = if (encEnabled) enc!!.getString("salt").also { require(it.isNotBlank()) } else null,
             device3APolicy = CatDevice3APolicy(

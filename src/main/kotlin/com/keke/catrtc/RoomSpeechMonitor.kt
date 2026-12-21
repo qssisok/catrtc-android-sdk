@@ -1,5 +1,7 @@
 package com.keke.catrtc
 
+import android.media.AudioFormat
+import io.livekit.android.audio.AudioBufferCallback
 import io.livekit.android.audio.AudioProcessorInterface
 import livekit.org.webrtc.AudioTrackSink
 import java.nio.ByteBuffer
@@ -12,7 +14,10 @@ import kotlin.math.*
  * outside the periodic render component, never with an unfiltered copy of the microphone.
  * Capture and render callbacks can run on different threads.
  */
-internal class RoomSpeechMonitor {
+internal class RoomSpeechMonitor(
+    private val mixer: StageAudio? = null,
+    private val onStereoChanged: () -> Unit = {}
+) {
     private companion object {
         const val N = 480
         const val MAX_AGE_NS = 30_000_000L
@@ -78,8 +83,9 @@ internal class RoomSpeechMonitor {
     }
 
     @Synchronized fun take(): Reading {
-        val observed = enabled && peak >= 0.0
-        val level = if (observed) ((10 * log10(max(1e-10, peak / (32768.0 * 32768.0))) + 60) * 100 / 60)
+        val stereoLevel = mixer?.takeVoiceLevel()
+        val observed = enabled && (peak >= 0.0 || stereoLevel != null)
+        val level = stereoLevel ?: if (observed) ((10 * log10(max(1e-10, peak / (32768.0 * 32768.0))) + 60) * 100 / 60)
             .roundToInt().coerceIn(0, 100) else null
         return Reading(level, aec.takeIf { observed }, corrected).also { peak = -1.0; corrected = 0 }
     }
@@ -89,11 +95,15 @@ internal class RoomSpeechMonitor {
     val input = AudioTrackSink { data, bits, rate, channels, count, _ ->
         synchronized(this) {
             fresh = false
-            if (!enabled || !aec || bits != 16 || rate != 48000 || channels != 1 ||
-                count != N || data.remaining() != N * 2) return@synchronized
+            if (!enabled || !aec || bits != 16 || rate != 48000 || channels !in 1..2 ||
+                count != N || data.remaining() != N * 2 * channels) return@synchronized
             val order = data.order()
             data.order(ByteOrder.nativeOrder())
-            for (i in mic.indices) mic[i] = data.getShort(data.position() + i * 2).toFloat()
+            for (i in mic.indices) {
+                val pos = data.position() + i * channels * 2
+                val first = data.getShort(pos).toFloat()
+                mic[i] = if (channels == 1) first else (first + data.getShort(pos + 2)) * .5f
+            }
             data.order(order)
             micAt = System.nanoTime()
             fresh = true
@@ -103,23 +113,78 @@ internal class RoomSpeechMonitor {
     // LiveKit's WebRTC processing buffers contain native float PCM, scaled as int16.
     private inner class Tap(private val output: Boolean) : AudioProcessorInterface {
         private var rate = 0
-        private var mono = false
+        private var planes = 0
         override fun getName() = if (output) "catrtc_render" else "catrtc_uplink"
         override fun isEnabled() = true
         override fun initializeAudioProcessing(sampleRateHz: Int, numChannels: Int) {
-            mono = numChannels == 1
+            planes = numChannels
+            if (!output && stereoInput != (numChannels == 2)) {
+                stereoInput = numChannels == 2
+                onStereoChanged()
+            }
             rate = sampleRateHz
         }
         override fun resetAudioProcessing(newRate: Int) { rate = newRate }
         override fun processAudio(numBands: Int, numFrames: Int, buffer: ByteBuffer) {
-            if (!mono || rate !in 16000..48000 || numFrames != rate / 100 ||
-                buffer.remaining() != numFrames * 4) return
+            // The WebRTC m150 JNI bridge exposes channels()[0] only. Never edit
+            // this partial view of a stereo frame; the complete PCM16 callback owns it.
+            if (!output && planes != 1) return
+            if (rate !in 16000..48000 || numFrames != rate / 100 || planes !in 1..2 ||
+                buffer.remaining() < numFrames * 4) return
             val order = buffer.order()
             buffer.order(ByteOrder.nativeOrder())
             try {
                 if (output) reference(buffer, rate, numFrames)
-                else processed(buffer, numFrames)
+                else {
+                    processed(buffer, numFrames)
+                    if (!buffer.isReadOnly) mixer?.post(buffer, numFrames, planes)
+                }
             } finally { buffer.order(order) }
+        }
+    }
+
+    @Volatile var stereoInput = false
+        private set
+    @Volatile var echo: StereoEcho? = null
+    val raw = PcmMeter()
+    private val planes = ByteBuffer.allocate(2 * N * 4).order(ByteOrder.nativeOrder())
+    val capture = object : AudioBufferCallback {
+        override fun onBuffer(buffer: ByteBuffer, audioFormat: Int, channelCount: Int, sampleRate: Int,
+                              bytesRead: Int, captureTimeNs: Long): Long {
+            val filter = echo
+            if (mixer == null || (!stereoInput && filter == null)) return captureTimeNs
+            if (audioFormat != AudioFormat.ENCODING_PCM_16BIT || channelCount !in 1..2 ||
+                sampleRate != 48000 || bytesRead != N * channelCount * 2 ||
+                buffer.limit() < bytesRead || buffer.isReadOnly) {
+                // Never let an unsupported microphone frame bypass the voice gate.
+                if (!buffer.isReadOnly) for (i in 0 until minOf(buffer.limit(), bytesRead)) buffer.put(i, 0)
+                return captureTimeNs
+            }
+
+            val order = buffer.order()
+            val position = buffer.position()
+            buffer.order(ByteOrder.nativeOrder())
+            buffer.position(0)
+            try {
+                // AudioRecord's SamplesReadyCallback follows this callback and
+                // already includes music. Meter both original channels here.
+                raw.sink.onData(buffer, 16, sampleRate, channelCount, N, captureTimeNs)
+                filter?.process(buffer, channelCount)
+                if (!stereoInput || channelCount != 2) return captureTimeNs
+                for (i in 0 until N) {
+                    planes.putFloat(i * 4, buffer.getShort(i * 4).toFloat())
+                    planes.putFloat((N + i) * 4, buffer.getShort(i * 4 + 2).toFloat())
+                }
+                mixer.post(planes, N, 2)
+                for (i in 0 until N) {
+                    buffer.putShort(i * 4, planes.getFloat(i * 4).roundToInt().toShort())
+                    buffer.putShort(i * 4 + 2, planes.getFloat((N + i) * 4).roundToInt().toShort())
+                }
+            } finally {
+                buffer.position(position)
+                buffer.order(order)
+            }
+            return captureTimeNs
         }
     }
 

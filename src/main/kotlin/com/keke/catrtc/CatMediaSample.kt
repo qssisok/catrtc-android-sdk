@@ -48,7 +48,35 @@ data class CatMediaSample(
     var playbackInterrupted: Boolean = false
         internal set
 
+    var requestedChannels: Int? = null
+        internal set
+    var channelFallback: String? = null
+        internal set
+    var playoutChannels: Int? = null
+        internal set
+    /** Local diagnostic count, 48 kHz frames processed by the independent capture AEC. */
+    var echoProcessedFrames: Long = 0
+        internal set
+
+    var music: CatMusicSample? = null
+        internal set
+
     internal fun toJson() = JSONObject().apply {
+        music?.let { m ->
+            put("bgm_state", m.bgmState)
+            put("bgm_playing", m.bgmState == "playing")
+            put("bgm_position_ms", m.bgmPositionMs)
+            put("bgm_local_volume", m.bgmLocalVolume)
+            put("bgm_publish_volume", m.bgmPublishVolume)
+            put("bgm_publishing", m.bgmPublishing)
+            put("ear_monitoring", m.earMonitoring)
+            put("voice_effect", m.voiceEffect.name.lowercase())
+            put("reverb", m.reverb.name.lowercase())
+            put("tx_channels", m.txChannels)
+        }
+        put("requested_channels", requestedChannels)
+        put("channel_fallback", channelFallback)
+        put("playout_channels", playoutChannels)
         put("role", if (role == CatRole.BROADCASTER) "broadcaster" else "audience")
         put("muted", muted)
         put("audio_level", audioLevel)
@@ -69,6 +97,15 @@ data class CatMediaSample(
         put("sample_rate_hz", sampleRateHz)
         put("network_type", network)
     }
+}
+
+internal fun channelFallback(requested: Int?, initial: String?, tx: Int?, input: Int?) = when {
+    requested != 2 || tx == 2 -> null
+    initial != null -> initial
+    tx != 1 -> null
+    input == 2 -> "negotiation"
+    input == 1 -> "capture"
+    else -> null
 }
 
 internal class RtpWindow {
@@ -96,7 +133,8 @@ internal class RtpWindow {
 }
 
 internal class PcmMeter {
-    data class Reading(val level: Int?, val rate: Int?, val frames: Long)
+    data class Reading(val level: Int?, val rate: Int?, val frames: Long, val channels: Int? = null)
+    private var measuredChannels: Int? = null
     private var rate: Int? = null
     private var frames = 0L
     private var peak: Int? = null
@@ -115,19 +153,33 @@ internal class PcmMeter {
         val level = ((db + 60) * 100 / 60).roundToInt().coerceIn(0, 100)
         synchronized(this) {
             peak = maxOf(peak ?: 0, level)
+            measuredChannels = channels.takeIf { it in 1..2 }
             rate = sampleRate
             frames += size / channels
         }
     }
-    @Synchronized fun take() = Reading(peak, rate, frames).also {
+    @Synchronized fun take() = Reading(peak, rate, frames, measuredChannels).also {
+        measuredChannels = null
         peak = null
         frames = 0
         rate = null
     }
 }
 
-internal class CatMediaStatistics(context: Context) {
-    val speech = RoomSpeechMonitor()
+internal class CatMediaStatistics(
+    context: Context, private val mixer: StageAudio? = null, onStereoChanged: () -> Unit = {}
+) {
+    val speech = RoomSpeechMonitor(mixer, onStereoChanged)
+    var requested: Int? = null
+    var initialFallback: String? = null
+    @Volatile private var playedChannels: Int? = null
+    fun playback(format: Int, rate: Int, channels: Int, bytes: ByteArray) {
+        if (channels !in 1..2 || bytes.isEmpty()) return
+        playedChannels = channels
+        if (format == android.media.AudioFormat.ENCODING_PCM_16BIT && rate == 48000) {
+            speech.echo?.remote?.offer(bytes, channels)
+        }
+    }
     val mic = PcmMeter()
     private val tx = RtpWindow()
     private val rx = RtpWindow()
@@ -177,7 +229,8 @@ internal class CatMediaStatistics(context: Context) {
     suspend fun sample(
         room: Room, role: CatRole, sending: Boolean, receiving: Boolean, media: Boolean,
         incoming: () -> Map<String, List<PcmMeter.Reading>> = { emptyMap() },
-        playback: RemotePlayback = RemotePlayback()
+        playback: RemotePlayback = RemotePlayback(),
+        voiceSending: Boolean = sending, currentAec: Boolean? = null
     ) = coroutineScope {
         val outbound = async { if (sending) report(room, true) else emptyList() }
         val inbound = async { if (receiving) report(room, false) else emptyList() }
@@ -193,7 +246,8 @@ internal class CatMediaStatistics(context: Context) {
         val jitter = down.filter { it.type == "inbound-rtp" && it.audio() }.mapNotNull { ms(it.n("jitter")) }.maxOrNull()
             ?: feedback.mapNotNull { ms(it.n("jitter")) }.maxOrNull()
         val txLoss = feedback.mapNotNull { it.n("fractionLost")?.toDouble() }.filter { it in 0.0..1.0 }.maxOrNull()
-        val cap = mic.take()
+        val recorded = mic.take()
+        val cap = speech.raw.take().takeIf { it.frames > 0 } ?: recorded
         val sent = speech.take()
         val streams = incoming()
         val readings = streams.values.flatten()
@@ -212,16 +266,23 @@ internal class CatMediaStatistics(context: Context) {
         val input = if (sending) runCatching {
             audio.activeRecordingConfigurations.singleOrNull()?.audioDevice?.type
         }.getOrNull() else null
-        CatMediaSample(role, !sending, (if (media) sent.level else cap.level).takeIf { sending }, txRate, rxRate, txLoss?.times(100),
+        CatMediaSample(role, !voiceSending, (if (media) sent.level else cap.level).takeIf { voiceSending }, txRate, rxRate, txLoss?.times(100),
             loss, rtt, jitter, mode, route(input), route(device?.type), cap.rate ?: decoded.rate,
             connection(), decoded.frames, decoded.level).also {
             it.remoteAudio = java.util.Collections.unmodifiableList(playback.snapshot(streams))
             it.playbackInterrupted = playback.interrupted
             it.renderFrames = rendered.frames
             it.renderLevel = rendered.level
-            if (sending) {
+            it.music = mixer?.take()
+            it.requestedChannels = requested
+            it.playoutChannels = playedChannels
+            playedChannels = null
+            it.channelFallback = channelFallback(requested, initialFallback, it.music?.txChannels, cap.channels)
+            it.echoProcessedFrames = speech.echo?.takeFrames() ?: 0
+            if (sending && media) it.aecEnabled = if (speech.echo == null) currentAec ?: sent.echo
+                else it.echoProcessedFrames > 0
+            if (voiceSending) {
                 it.captureLevel = cap.level
-                it.aecEnabled = sent.echo
                 it.echoRecoveryCount = sent.correctedFrames
             }
         }

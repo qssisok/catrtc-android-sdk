@@ -8,11 +8,12 @@ data class CatRemoteAudioSample(
     val decodedFrames: Long,
     val audioLevel: Int?,
     val muted: Boolean,
-    val volume: Int
+    val volume: Int,
+    val rxChannels: Int? = null
 ) {
     internal fun toJson() = JSONObject()
         .put("uid", uid).put("decoded_frames", decodedFrames).put("audio_level", audioLevel)
-        .put("muted", muted).put("volume", volume)
+        .put("muted", muted).put("volume", volume).put("rx_channels", rxChannels)
 }
 
 /** Keyed by stable participant identity. One instance per room session, not per track. */
@@ -36,6 +37,6 @@ internal class RemotePlayback {
 
     fun snapshot(readings: Map<String, List<PcmMeter.Reading>>) = readings.map { (uid, tracks) ->
         CatRemoteAudioSample(uid, tracks.sumOf { it.frames }, tracks.mapNotNull { it.level }.maxOrNull(),
-            muted(uid), volume(uid))
+            muted(uid), volume(uid), tracks.mapNotNull { it.channels }.distinct().singleOrNull())
     }
 }

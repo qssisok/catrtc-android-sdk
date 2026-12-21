@@ -33,7 +33,8 @@ data class CatRtcSessionConfig(
     val encryptionKey: String? = null,
     val encryptionSalt: String? = null,
     val device3APolicy: CatDevice3APolicy = CatDevice3APolicy(),
-    val routeVersion: Long = 0L
+    val routeVersion: Long = 0L,
+    val stereoSupported: Boolean = false
 )
 
 data class CatSpeakerVolume(val uid: String, val volume: Int)

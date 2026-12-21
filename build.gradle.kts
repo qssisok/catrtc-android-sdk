@@ -5,7 +5,7 @@ plugins {
 }
 
 group = "com.keke.catrtc"
-version = "1.1.0"
+version = "1.2.0"
 
 android {
     namespace = "com.keke.catrtc"
@@ -58,7 +58,7 @@ android {
 dependencies {
     implementation("io.livekit:livekit-android:2.32.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
-    implementation("com.google.oboe:oboe:1.9.0")
+    implementation("com.google.oboe:oboe:1.9.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")

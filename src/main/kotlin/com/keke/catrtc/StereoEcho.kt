@@ -1,0 +1,102 @@
+package com.keke.catrtc
+
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+/** The playback and microphone threads can run in different 10 ms bursts. */
+internal class RenderQueue {
+    private val blocks = Array(12) { ShortArray(960) }
+    private var head = 0
+    private var size = 0
+    private var last = 0L
+
+    private fun reserve(): ShortArray {
+        if (size == blocks.size) {
+            head = (head + 1) % blocks.size
+            size--
+        }
+        last = System.nanoTime()
+        return blocks[(head + size++) % blocks.size]
+    }
+
+    @Synchronized fun offer(samples: ShortArray) { samples.copyInto(reserve()) }
+
+    @Synchronized fun offer(bytes: ByteArray, channels: Int) {
+        if (channels !in 1..2 || bytes.size != channels * 960) return
+        val next = reserve()
+        // Android AudioTrack PCM16 is little-endian.
+        for (i in next.indices) {
+            val j = if (channels == 2) i * 2 else i and -2
+            next[i] = ((bytes[j].toInt() and 255) or (bytes[j + 1].toInt() shl 8)).toShort()
+        }
+    }
+
+    @Synchronized fun take(out: ShortArray): Boolean {
+        if (System.nanoTime() - last > 120_000_000L) size = 0
+        if (size == 0) return false
+        blocks[head].copyInto(out)
+        head = (head + 1) % blocks.size
+        size--
+        return true
+    }
+
+    @Synchronized fun clear() { size = 0 }
+}
+
+/** Microphone-only echo processing, before the stereo music bus. */
+internal class StereoEcho private constructor() : AutoCloseable {
+    private external fun createFilter(): Long
+    private external fun destroyFilter(handle: Long)
+    private external fun cancelEcho(handle: Long, microphone: ShortArray, reference: ShortArray)
+
+    private var handle = createFilter()
+    val remote = RenderQueue()
+    val local = RenderQueue()
+    private val microphone = ShortArray(960)
+    private val reference = ShortArray(960)
+    private val accompaniment = ShortArray(960)
+    private var processed = 0L
+
+    @Synchronized fun takeFrames(): Long = processed.also { processed = 0 }
+
+    @Synchronized fun process(buffer: ByteBuffer, channels: Int) {
+        if (handle == 0L) {
+            for (i in 0 until 480 * channels) buffer.putShort(i * 2, 0)
+            return
+        }
+        if (!remote.take(reference)) reference.fill(0)
+        if (local.take(accompaniment)) {
+            for (i in reference.indices) {
+                reference[i] = (reference[i] + accompaniment[i]).coerceIn(-32768, 32767).toShort()
+            }
+        }
+        check(buffer.order() == ByteOrder.nativeOrder())
+        for (i in microphone.indices) {
+            microphone[i] = buffer.getShort(if (channels == 2) i * 2 else i and -2)
+        }
+        cancelEcho(handle, microphone, reference)
+        for (i in 0 until channels * 480) {
+            buffer.putShort(i * 2, microphone[if (channels == 2) i else i * 2])
+        }
+        processed += 480
+    }
+
+    @Synchronized override fun close() {
+        destroyFilter(handle)
+        handle = 0
+        microphone.fill(0)
+        reference.fill(0)
+        accompaniment.fill(0)
+        remote.clear()
+        local.clear()
+    }
+
+    companion object {
+        fun create(): StereoEcho? = try {
+            System.loadLibrary("catrtc_echo")
+            StereoEcho().takeIf { it.handle != 0L }
+        } catch (_: UnsatisfiedLinkError) {
+            null // Negotiate mono and keep WebRTC AEC on devices without the native DSP.
+        }
+    }
+}

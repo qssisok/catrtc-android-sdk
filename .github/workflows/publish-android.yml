@@ -25,6 +25,8 @@ jobs:
           log-accepted-android-sdk-licenses: false
       - name: Install native toolchain
         run: sdkmanager --install "cmake;3.22.1" "ndk;27.2.12479018" "platforms;android-34"
+      - name: Verify stereo echo cancellation and double talk
+        run: sh src/test/cpp/run.sh
       - name: Test and build Maven distribution
         run: |
           set -o pipefail
@@ -39,8 +41,10 @@ jobs:
             gradle --max-workers 2 "${tasks[@]}"
           fi
           aar=$(find build/distribution -name '*.aar' -print -quit)
+          unzip -p "$aar" assets/catrtc-speexdsp-LICENSE.txt | cmp - src/main/cpp/speexdsp/COPYING
           for abi in arm64-v8a armeabi-v7a; do
             unzip -Z1 "$aar" | grep -Fx "jni/$abi/libcatrtc_oboe.so"
+            unzip -Z1 "$aar" | grep -Fx "jni/$abi/libcatrtc_echo.so"
           done
       - uses: actions/upload-artifact@v4
         with:
@@ -80,10 +84,14 @@ jobs:
           python3 - <<'PY'
           import os
           from pathlib import Path
-          repo, deps, source = [s.split("~~~")[0] for s in Path("README.md").read_text().split("~~~kotlin\n")[1:]]
+          repo, deps, source, music = [s.split("~~~")[0] for s in Path("README.md").read_text().split("~~~kotlin\n")[1:]]
           # Validate main against its own build. Release tags must resolve from the public feed.
           if not os.environ["GITHUB_REF"].startswith("refs/tags/"):
-              candidate = (Path(os.environ["RUNNER_TEMP"]) / "candidate").as_uri()
+              root = Path(os.environ["RUNNER_TEMP"]) / "candidate"
+              candidate = root.as_uri()
+              # Check that the documented dependency resolves from the just-built repository.
+              archive, = root.glob("com/keke/catrtc/catrtc-android-sdk/*/*.aar")
+              assert "com.keke.catrtc:catrtc-android-sdk:" + archive.parent.name + '"' in deps
               repo = repo.replace("https://qssisok.github.io/catrtc-ios-sdk/maven", candidate)
               assert candidate in repo
           Path("settings.gradle.kts").write_text("""
@@ -109,7 +117,7 @@ jobs:
           """ + deps)
           Path("gradle.properties").write_text("android.useAndroidX=true\norg.gradle.jvmargs=-Xmx2g\n")
           Path("src/main/AndroidManifest.xml").write_text("<manifest><application/></manifest>")
-          Path("src/main/java/Room.kt").write_text(source)
+          Path("src/main/java/Room.kt").write_text(source + "\n" + music)
           PY
           set -o pipefail
           # Hosted runners can share a rate-limited Central IP. Keep the mirror CI-only.
@@ -123,8 +131,9 @@ jobs:
             gradle --max-workers 2 "${tasks[@]}"
           fi
           apk=$(find build/outputs/apk/debug -name '*.apk' -print -quit)
+          unzip -Z1 "$apk" | grep -Fx 'assets/catrtc-speexdsp-LICENSE.txt'
           for abi in arm64-v8a armeabi-v7a; do
-            for lib in libcatrtc_oboe.so liboboe.so libc++_shared.so liblivekit_ffi.so liblkjingle_peerconnection_so.so; do
+            for lib in libcatrtc_oboe.so libcatrtc_echo.so liboboe.so libc++_shared.so liblivekit_ffi.so liblkjingle_peerconnection_so.so; do
               unzip -Z1 "$apk" | grep -Fx "lib/$abi/$lib"
             done
           done
@@ -165,7 +174,7 @@ jobs:
           fi
           cp "repository/$root/"*.aar .
           sha256sum *.aar *.zip > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" *.aar *.zip SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag "${release_args[@]}" --title "CatRTC Android $GITHUB_REF_NAME" --notes "Android voice rooms with iOS and Windows. Per-user playback controls, decoder telemetry, room tickets, versioned routing, media focus handling and offline recovery. See README for Gradle integration and device testing."
+          gh release create "$GITHUB_REF_NAME" *.aar *.zip SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag "${release_args[@]}" --title "CatRTC Android $GITHUB_REF_NAME" --notes "Android voice rooms with iOS and Windows. Stereo music mixing after microphone echo cancellation, independent monitor and publish levels, vocal mute, voice effects, reverb, route-safe in-ear monitoring and per-peer channel telemetry. See README for Gradle integration and device testing."
           cd repository
           for f in "$root"/*.{aar,pom,jar,module}; do
             curl --fail --retry 2 -u "$GITHUB_ACTOR:$GH_TOKEN" --upload-file "$f" "https://maven.pkg.github.com/$GITHUB_REPOSITORY/$f"

@@ -41,6 +41,7 @@ class BusinessGatewayTest {
             val client = CatGatewayClient("http://127.0.0.1:${server.localPort}") { "biz${++number}" }
             val cfg = client.fetchTokenSession("me", "42", deviceModel = "model", osVersion = "35")
             assertEquals(5000000000L, cfg.routeVersion)
+            assertFalse(cfg.stereoSupported)
             assertEquals(cfg.routeVersion, client.fetchRoute("me", "42").routeVersion)
             client.reportFallback("me", "42", 2001, "test", routeVersion = cfg.routeVersion)
             client.reportTelemetry(cfg, "stats", null)
