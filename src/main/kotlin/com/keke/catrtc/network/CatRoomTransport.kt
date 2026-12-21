@@ -279,7 +279,7 @@ internal class CatRoomTransport(
         )
         val publish = AudioTrackPublishDefaults(
             audioBitrate = cfg.audioProfile.ceilingKbps * 1000,
-            dtx = voice, red = true
+            dtx = voice, red = encryption == null
         )
         val audio = if (media) AudioOptions(
             audioOutputType = AudioType.MediaAudioType(),
