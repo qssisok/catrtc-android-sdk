@@ -83,6 +83,7 @@ internal class CatRoomTransport(
 
     private inner class Session(var config: CatRtcSessionConfig, val media: Boolean) {
         val quality = CallQuality()
+        val startup = PublicationStartup()
         val continuity = AudioContinuity(SystemClock::elapsedRealtime)
         var migration: Job? = null
         private val stereoPreferred = musicStereoEnabled
@@ -191,6 +192,7 @@ internal class CatRoomTransport(
         var focus: MediaFocus? = null
         var routeQuery: Job? = null
         fun detachMic() {
+            startup.stop(resetRetries = false)
             configureSuppression(stopping = true)
             if (media) mic?.setAudioBufferCallback(null)
             meters.speech.raw.take()
@@ -484,7 +486,7 @@ internal class CatRoomTransport(
 
     private fun requestMigration(
         s: Session, old: Room, cfg: CatRtcSessionConfig, client: CatGatewayClient,
-        stalled: AudioContinuity.Side? = null
+        stalled: AudioContinuity.Side? = null, startupMic: LocalAudioTrack? = null
     ) {
         val intent = s.intent
         fun active() = current === s && s.ready && !s.recovering && s.room === old && s.config === cfg
@@ -502,6 +504,15 @@ internal class CatRoomTransport(
             if (!active() || !verifyRoute(s, CatRoomRoute(fresh.roomId, fresh.provider, fresh.routeVersion))) return@launch
             if (RoomRecovery.migration(cfg, fresh)) {
                 recover(s, old, client, fresh)
+            } else if (startupMic != null && intent == s.intent && RoomRecovery.matches(cfg, fresh) &&
+                expectsSender(s, old, startupMic)) {
+                // A server grant can arrive after media, focus or seat state changed.
+                val counter = s.meters.probeSender(old, startupMic)
+                if (!active() || intent != s.intent || !expectsSender(s, old, startupMic)) return@launch
+                s.startup.observe(counter)
+                if (s.startup.waiting(SystemClock.elapsedRealtime()) != null) {
+                    recover(s, old, client, fresh)
+                }
             } else if (stalled != null && intent == s.intent && RoomRecovery.matches(cfg, fresh) &&
                 expected(s, old, stalled) && s.continuity.beginRepair(stalled)) {
                 // The WebRTC ADM is owned by the room. Rebuild it with the fresh grant,
@@ -597,10 +608,14 @@ internal class CatRoomTransport(
             }
             is RoomEvent.TrackPublished -> if (e.participant === room.localParticipant) reconcileMic(s)
             is RoomEvent.Reconnecting -> {
+                s.startup.stop()
                 s.continuity.disconnected()
                 s.quality.reconnecting()
             }
             is RoomEvent.Reconnected -> {
+                s.mic?.takeIf { expectsSender(s, room, it) }?.let {
+                    s.startup.start(SystemClock.elapsedRealtime(), System.currentTimeMillis() * 1000.0)
+                }
                 s.quality.recovered()
                 if (s.voiceMuted) s.blockCapture()
                 reconcileMic(s)
@@ -652,6 +667,7 @@ internal class CatRoomTransport(
 
     private fun stop(s: Session, unpublish: Boolean, done: (Boolean) -> Unit = {}) {
         ++s.intent
+        s.startup.stop()
         s.wantsMic = false
         if (unpublish) s.relinquish()
         s.output.ear(false)
@@ -823,6 +839,16 @@ internal class CatRoomTransport(
                     fun valid() = current === s && s.room === room && s.intent == ticket && s.role == CatRole.BROADCASTER
                     var attempts = 40
                     while (valid() && !s.allowed() && attempts-- > 0) delay(75)
+                    // Simultaneous remote subscriptions and the first microphone can request
+                    // competing offers on a single connection. Let incoming sections bind first.
+                    if (s.media && s.config.encryptionKey != null && valid() && s.allowed() &&
+                        local.getTrackPublication(Track.Source.MICROPHONE) == null && room.remoteParticipants.isNotEmpty()) {
+                        delay(kotlin.random.Random.nextLong(80, 161))
+                        var remaining = 12
+                        while (valid() && s.allowed() && remaining-- > 0 && room.remoteParticipants.values.any { peer ->
+                            peer.trackPublications.values.any { it.kind == Track.Kind.AUDIO && !it.muted && it.track == null }
+                        }) delay(20)
+                    }
                     if (!valid()) return@withLock
                     if (!s.allowed()) {
                         listener()?.onConnectionFatalError(CatErrorCode.PUBLISH_UNAUTHORIZED, "seat_not_granted")
@@ -863,6 +889,7 @@ internal class CatRoomTransport(
                             // The same SSRC can outlive mute/resume. Android WebRTC
                             // timestamps RTCP reports in Unix microseconds.
                             s.meters.budget = AudioBudget(s.config.audioProfile, System.currentTimeMillis() * 1000.0)
+                            if (s.media) s.startup.start(SystemClock.elapsedRealtime(), s.meters.budget!!.startedUs)
                             AudioSenderBudget.apply(mic, s.config.audioProfile.ceilingKbps)
                             if (s.media) mic.setAudioBufferCallback(s.meters.speech.capture)
                             if (s.media && mic.options.echoCancellation) mic.addSink(s.meters.speech.input)
@@ -944,6 +971,13 @@ internal class CatRoomTransport(
         }
     }
 
+    private fun expectsSender(s: Session, room: Room, mic: LocalAudioTrack) =
+        current === s && s.ready && s.media && !s.recovering && s.room === room && s.mic === mic &&
+            room.state == Room.State.CONNECTED && !s.playback.interrupted && !s.masterMuted &&
+            (!s.voiceMuted || s.output.mixer.wantsPublish()) && s.sending() &&
+            RoomRecovery.resumeMic(s.role, s.wantsMic, s.allowed()) &&
+            context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
     private suspend fun stats(s: Session, room: Room) {
         while (current === s && s.room === room) {
             delay(1000)
@@ -963,21 +997,41 @@ internal class CatRoomTransport(
                     if (snap.nsEnabled == null && (s.voiceMuted || snap.captureLevel != null)) snap.nsEnabled = !s.voiceMuted && mic.options.noiseSuppression
                 }
                 if (s.media) snap.continuity = s.continuity.take()
-                enqueue(s, "stats", snap)
+                val now = SystemClock.elapsedRealtime()
+                val action = if (mic != null && expectsSender(s, room, mic)) {
+                    s.startup.observe(s.meters.currentSender)
+                    snap.publishWaitMs = s.startup.waiting(now)
+                    if (snap.publishWaitMs != null && s.migration?.isActive != true &&
+                        (snap.schedulerGapMs ?: 0L) < 250L &&
+                        context.getSystemService(ConnectivityManager::class.java)?.activeNetwork != null) {
+                        s.startup.next(now)
+                    } else null
+                } else null
+                // Queue the observed timeout once, even behind an in-flight upload.
+                // Both the wait value and the retry use this exact sample timestamp.
+                enqueue(s, "stats", snap, preserve = action != null)
                 onSample(snap)
                 for (remote in snap.remoteAudio) {
                     if (current !== s || s.room !== room) break
                     onRemoteSample(remote)
                 }
+                if (action != null && mic != null && ticket == s.intent && expectsSender(s, room, mic)) {
+                    if (action == PublicationStartup.Action.REAUTHORIZE && gateway != null) {
+                        requestMigration(s, room, s.config, gateway, startupMic = mic)
+                    } else {
+                        stop(s, true)
+                        listener()?.onConnectionFatalError(CatErrorCode.ICE_MEDIA_FAILED, "audio_publish_timeout")
+                    }
+                }
             }
         }
     }
 
-    private fun enqueue(s: Session, event: String, sample: CatMediaSample?) {
+    private fun enqueue(s: Session, event: String, sample: CatMediaSample?, preserve: Boolean = false) {
         val progress = s.quality.next(gateway?.telemetryCarrier)
         sample?.callProgress = progress
         val client = gateway ?: return
-        if (event == "stats" && upload?.isActive == true) return
+        if (event == "stats" && !preserve && upload?.isActive == true) return
         val cfg = s.config
         val source = s.room
         val last = upload

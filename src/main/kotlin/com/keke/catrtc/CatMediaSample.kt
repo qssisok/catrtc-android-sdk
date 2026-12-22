@@ -32,6 +32,9 @@ data class CatMediaSample(
 ) {
     internal var callProgress: CallProgress? = null
     internal var continuity: AudioContinuity.Sample? = null
+    /** Elapsed time while waiting for fresh sender RTP, omitted once packet progress is confirmed. */
+    var publishWaitMs: Long? = null
+        internal set
     val captureGapMs: Long? get() = continuity?.captureGapMs
     /** ADM render PCM before operating-system volume, not proof of audible output. */
     val playoutGapMs: Long? get() = continuity?.playoutGapMs
@@ -110,6 +113,7 @@ data class CatMediaSample(
 
     internal fun toJson() = JSONObject().apply {
         callProgress?.write(this)
+        put("publish_wait_ms", publishWaitMs)
         put("capture_gap_ms", captureGapMs)
         put("playout_gap_ms", playoutGapMs)
         put("scheduler_gap_ms", schedulerGapMs)
@@ -270,6 +274,12 @@ internal class CatMediaStatistics(
     }
     val mic = PcmMeter { frame(AudioContinuity.Side.CAPTURE) }
     var budget: AudioBudget? = null
+    var currentSender: RTCStats? = null
+        private set
+
+    suspend fun probeSender(room: Room, mic: LocalAudioTrack): RTCStats? =
+        report(room, mic).singleOrNull { it.type == "outbound-rtp" && it.audio() && it.members["active"] != false }
+
     private val concealment = ConcealmentWindow()
     private val emitted = ConcealmentWindow()
     private val receive = ReceiveWindow()
@@ -352,6 +362,7 @@ internal class CatMediaStatistics(
         val feedback = publication?.let { currentSenderFeedback(up, it.startedUs) }
         val report = feedback?.let { senderFeedback(it) }
         val sender = up.singleOrNull { it.type == "outbound-rtp" && it.audio() && it.members["active"] != false }
+        currentSender = sender
         val retransmit = publication?.retransmissions?.sample(
             sender?.n("ssrc")?.let { sender.id + "/" + it }, sender?.timestampUs,
             sender?.n("retransmittedBytesSent")?.toLong()
