@@ -29,15 +29,37 @@ class RoomRecoveryTest {
     @Test fun retainsNativePolicyWhileConnected() {
         val policy = RoomRecovery({ false })
         assertNotNull(policy.getNextRetryDelay(attempt))
-        assertFalse(policy.canRecover(DisconnectReason.UNKNOWN_REASON))
+        assertFalse(policy.takeOfflineRecovery(DisconnectReason.UNKNOWN_REASON))
     }
 
     @Test fun offlineStopsNativeSocketsAndNeverOverridesRemovalOrDuplicate() {
-        val policy = RoomRecovery({ true })
-        assertNull(policy.getNextRetryDelay(attempt))
         for (reason in DisconnectReason.values()) {
-            assertEquals(reason.name, reason == DisconnectReason.UNKNOWN_REASON, policy.canRecover(reason))
+            val policy = RoomRecovery({ true })
+            assertNull(policy.getNextRetryDelay(attempt))
+            assertEquals(reason.name, reason == DisconnectReason.UNKNOWN_REASON, policy.takeOfflineRecovery(reason))
+            assertFalse(policy.takeOfflineRecovery(DisconnectReason.UNKNOWN_REASON))
         }
+    }
+
+    @Test fun newRoomCanRecoverImmediatelyAfterRepairOrMigration() {
+        // A replacement room can genuinely lose connectivity before the old
+        // room's 30 second recovery window would have elapsed.
+        val previous = RoomRecovery({ false })
+        assertFalse(previous.takeOfflineRecovery(DisconnectReason.UNKNOWN_REASON))
+        repeat(2) {
+            val replacement = RoomRecovery({ true })
+            assertNull(replacement.getNextRetryDelay(attempt))
+            assertTrue(replacement.takeOfflineRecovery(DisconnectReason.UNKNOWN_REASON))
+            assertFalse(replacement.takeOfflineRecovery(DisconnectReason.UNKNOWN_REASON))
+        }
+        assertEquals(30_000L, RoomRecovery.WINDOW_MS)
+    }
+
+    @Test fun lateRetryCannotRearmAClosedRoom() {
+        val policy = RoomRecovery({ true })
+        assertFalse(policy.takeOfflineRecovery(DisconnectReason.UNKNOWN_REASON))
+        assertNull(policy.getNextRetryDelay(attempt))
+        assertFalse(policy.takeOfflineRecovery(DisconnectReason.UNKNOWN_REASON))
     }
 
     @Test fun neverResumesAnOldSeatOrMutedMic() {

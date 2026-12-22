@@ -177,7 +177,6 @@ internal class CatRoomTransport(
             output.mixer.gate(false, false)
         }
         var recovering = false
-        var recoveryNotBefore = 0L
         var observing: Job? = null
         var measuring: Job? = null
         var room: Room? = null
@@ -582,7 +581,6 @@ internal class CatRoomTransport(
         s.routeQuery?.cancel()
         if (ticket == null) s.migration?.cancel()
         s.blockCapture()
-        s.recoveryNotBefore = SystemClock.elapsedRealtime() + RoomRecovery.WINDOW_MS
         ++s.intent // invalidate in-flight publications, keep the user's latest mute choice
         s.reminder?.cancel()
         s.observing?.cancel()
@@ -678,8 +676,7 @@ internal class CatRoomTransport(
                 CatSpeakerVolume(it.identity?.value ?: return@mapNotNull null, (it.audioLevel * 255).roundToInt().coerceIn(0, 255))
             })
             is RoomEvent.Disconnected -> {
-                val retry = (room.reconnectPolicy as? RoomRecovery)?.canRecover(e.reason) == true &&
-                    SystemClock.elapsedRealtime() >= s.recoveryNotBefore
+                val retry = (room.reconnectPolicy as? RoomRecovery)?.takeOfflineRecovery(e.reason) == true
                 Log.w("CatRTC", "room_disconnected reason=${e.reason.name} recover=$retry")
                 if (retry && gateway != null) recover(s, room, gateway)
                 else {

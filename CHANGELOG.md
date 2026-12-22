@@ -2,6 +2,7 @@
 
 ## 1.7.0
 
+- 修复节点迁移或媒体修复完成后短时间内再断网导致无法恢复的问题。每次掉线只允许当前连接重新授权一次，仍以服务端麦位和用户开闭麦选择为准。
 - 依赖更新为 `com.keke.catrtc:catrtc-android-sdk:1.7.0`。升级后请重新编译使用会话类型的宿主模块。
 - 新增绑定 AppID 和 UID 的 `CatGatewayClient`，由宿主按账号和业务房间向业务服务申请短期 Token。AppSecret 仅保存在服务端。
 - 新增 `CatRtcEngineImpl.joinRoom(roomId)` 和 `renewToken`。SDK 核对应用、用户、房间和媒体凭证，并为路由查询、降级上报和水晶球遥测携带应用标识。
