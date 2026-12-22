@@ -402,7 +402,7 @@ internal class CatRoomTransport(
                 continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
                 audioJitterBufferFastAccelerate = true
             }
-            room.connect(endpoint, cfg.token, ConnectOptions(autoSubscribe = true, singlePeerConnection = false, rtcConfig = rtc))
+            room.connect(endpoint, cfg.token, ConnectOptions(autoSubscribe = true, singlePeerConnection = s.media && cfg.encryptionKey != null, rtcConfig = rtc))
             while (room.state == Room.State.CONNECTING || room.state == Room.State.RECONNECTING) delay(25)
         }
         currentCoroutineContext().ensureActive()
