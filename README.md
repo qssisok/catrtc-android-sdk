@@ -1,8 +1,10 @@
 # CatRTC Android SDK
 
-**1.6.0 · Android 8.0+ · arm64-v8a / armeabi-v7a · JDK 17**
+**1.7.0 · Android 8.0+ · arm64-v8a / armeabi-v7a · JDK 17**
 
-用两个不同的 UID 加入同一语聊房，即可在 Android、iOS 和 Windows 之间收发语音。上麦后由用户控制麦克风，下麦后继续收听。网关与 SFU 由接入方部署。
+用同一 AppID 下两个不同的 UID 加入同一语聊房，即可在 Android、iOS 和 Windows 之间收发语音。上麦后由用户控制麦克风，下麦后继续收听。网关与 SFU 由接入方部署。
+
+[版本记录](CHANGELOG.md)
 
 ## 安装
 
@@ -31,18 +33,18 @@ android {
 }
 
 dependencies {
-    implementation("com.keke.catrtc:catrtc-android-sdk:1.6.0")
+    implementation("com.keke.catrtc:catrtc-android-sdk:1.7.0")
 }
 ~~~
 
-需要本地源时，从 [Android 发行页](https://github.com/qssisok/catrtc-android-sdk/releases/tag/v1.6.0) 下载 `catrtc-maven.zip`，按 SHA256SUMS 校验并解压至项目根目录的 catrtc-maven 文件夹。将第一个仓库的 URL 表达式替换为 `uri(rootDir.resolve("catrtc-maven"))`。第三方依赖仍从 Google Maven、Maven Central 和上述 JitPack 源获取。
+需要本地源时，从 [Android 发行页](https://github.com/qssisok/catrtc-android-sdk/releases/tag/v1.7.0) 下载 `catrtc-maven.zip`，按 SHA256SUMS 校验并解压至项目根目录的 catrtc-maven 文件夹。将第一个仓库的 URL 表达式替换为 `uri(rootDir.resolve("catrtc-maven"))`。第三方依赖仍从 Google Maven、Maven Central 和上述 JitPack 源获取。
 
 ## 语聊房接入
 
-1. 使用经业务层认证的 HTTPS 网关。服务端校验身份、房间和麦位，覆盖客户端提交的身份提示，生产环境禁用开发麦位功能。不要在应用内保存服务端密钥。
-2. 用 `CatGatewayClient("https://rtc.example.com") { ticketStore.currentTicket() }` 获取网关实例。由业务服务完成登录和房间准入校验，再向客户端签发短期业务票据。闭包每次返回当前房间的有效票据原文，不带 Bearer 前缀。取票、复网、查询路由与降级上报都会重新调用。业务凭证过期时请刷新，开发用的麦位提示与生产票据不能混用。遥测只使用 RTC 会话凭证。
-3. 在后台线程调用 `gateway.fetchTokenSession(uid, roomId)`。以返回的房间、账号、服务商、声道能力和路由版本为准，其他服务商的会话应交给对应引擎。
-4. 创建 RoomAudio，传入同一网关客户端、CatRtcEventListener 实现和采样处理函数。调用 join，收到 0 后以听众身份收听。避免在回调中做阻塞操作。
+1. 在开发者平台创建应用，用 AppID 初始化客户端。AppSecret 仅保存在业务服务端。业务服务先校验登录用户、房间准入和麦位，再为该 AppID、UID 和业务房间签发短期入房 Token。
+2. 调用下方的 `applicationGateway`。传入 HTTPS 网关和取票函数，函数按 UID 与房间 ID 返回有效 Token 原文，去掉 Bearer 前缀。SDK 会在后台取票、续期、重连、查询路由和上报降级时调用它。票据应匹配当前麦位。遥测仅使用网关换发的媒体凭证。
+3. 创建 RoomAudio，传入同一个网关、CatRtcEventListener 实现和采样处理函数。调用 `join(roomId)`，收到 0 后以听众身份收听。收到 `onTokenPrivilegeWillExpire` 时调用 `renew`。回调返回 false 时应先核对房间、麦位、票据和网络，再决定是否重试。
+4. 需要先选路或指定首选地域时，在后台线程调用 `requestSession`，以返回的服务商、声道能力和路由版本为准。CatRTC 的会话可交给 `join(config)`，其他服务商的会话转交对应引擎。两种入房方式选一种即可。
 5. 用户点击上麦后，申请 RECORD_AUDIO 运行时权限。Android 12 及以上访问蓝牙设备信息时申请 BLUETOOTH_CONNECT。等待业务服务确认 SFU 已授权，再调用 takeSeat。主播默认可以保持闭麦，由用户主动开麦。
 6. 闭麦调用 mute(true)，恢复时传 false。下麦立即停止本地发布，并让业务服务收回发布权限。退出页面或切换房间前调用 leave，等回调完成后再入房。
 
@@ -50,6 +52,13 @@ dependencies {
 import android.content.Context
 import com.keke.catrtc.*
 import com.keke.catrtc.network.CatGatewayClient
+
+fun applicationGateway(
+    baseUrl: String,
+    appId: String,
+    uid: String,
+    ticket: (uid: String, roomId: String) -> String
+) = CatGatewayClient(baseUrl, appId, uid, tokenProvider = ticket)
 
 // 在后台线程取票。可不指定首选地域。
 fun requestSession(gateway: CatGatewayClient, uid: String, roomId: String, preference: String?) =
@@ -91,6 +100,10 @@ class RoomAudio(
 
     val music = MusicControls(rtc)
 
+    fun join(roomId: String, result: (Int) -> Unit) = rtc.joinRoom(roomId, result)
+
+    fun renew(result: (Boolean) -> Unit) = rtc.renewToken(result)
+
     fun join(config: CatRtcSessionConfig, result: (Int) -> Unit) {
         require(config.provider == "catrtc")
         rtc.joinRoomAudio(config, result)
@@ -122,6 +135,14 @@ class RoomAudio(
     fun leave(done: () -> Unit) = rtc.leaveChannel(done)
 }
 ~~~
+
+## 1.7.0 应用隔离与迁移
+
+- 业务房间 ID 最长 72 个 UTF-8 字节，保留前缀 `ca17.` 由平台使用。服务端签发业务 Token 时应将 `iss` 设为 AppID、`aud` 设为 `catrtc-join`，绑定 `sub`、`room_id`、`scene`、`can_publish` 和 `can_subscribe`。使用 HS256 和 AppSecret 的 UTF-8 原文签名，`iat`、`exp` 为整数 Unix 秒，有效期不超过 3600 秒。
+- 请重新编译使用会话类型的宿主模块。原单应用网关构造方式保留，接入开放平台时改用带 AppID 和 UID 的构造方式。AppID 为 8 至 32 位 ASCII 字母或数字。切换应用或账号先离房，再创建新网关和引擎。
+- 业务侧使用逻辑房间 ID。网关负责生成隔离的媒体房间名，SDK 校验应用、用户、房间及媒体票据是否匹配。水晶球排查问题时，先选应用，再按逻辑房间 ID 和 UID 查询。同一 ID 可在不同应用中使用。
+- 续期时先确保取票函数能返回当前有效的业务 Token。`renew` 换取新的媒体凭证，并更新遥测和过期提醒。底层连接由 LiveKit 管理。发布权限变更须由业务服务同步到 SFU。
+- 默认要求 HTTPS 和 WSS。仅在隔离的本地联调环境可向构造函数显式传入 `allowInsecureDevelopment = true`。请勿将票据写入日志、错误追踪或本地持久化配置。
 
 ## 1.6.0 采集与播放连续性
 
@@ -262,7 +283,7 @@ class MusicControls(private val rtc: CatRtcEngineImpl) {
 | --- | --- |
 | onRemoteUserJoined / onRemoteUserLeft | 更新成员列表，远端音频自动订阅。 |
 | onRemoteAudioMuted | 同步远端麦克风状态，结合业务麦位事件显示席位。 |
-| onTokenPrivilegeWillExpire | 在后台为同一用户和房间申请新票据，调用 refresh 更新监控票据和提醒。媒体信令由 LiveKit 管理。身份、密钥或服务商变化时退房重进。 |
+| onTokenPrivilegeWillExpire | 应用模式调用 renew。旧接口 refresh 只接收同一会话的媒体票据。身份、密钥或服务商变化时退房重进。 |
 | onConnectionFatalError | 记录错误码和脱敏原因，先处理权限或网络问题，避免循环重试。 |
 | -5 / 1001 / 1002 | 分别检查发布授权、系统录音权限和音频设备。授权恢复后需重新主动开麦。 |
 | 2004 | 服务端确认已切换引擎且未设置 onRoomRouteChanged 时通知宿主，重新查询房间路由和票据。 |

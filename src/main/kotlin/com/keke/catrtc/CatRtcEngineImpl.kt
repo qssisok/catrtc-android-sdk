@@ -98,6 +98,16 @@ class CatRtcEngineImpl(
         this.listener = listener
     }
 
+    /** Fetch the host's current business ticket off the main thread and join as a listener. */
+    fun joinRoom(roomId: String, callback: (Int) -> Unit) {
+        online?.joinApp(roomId, callback) ?: callback(CatErrorCode.ENGINE_UNINITIALIZED)
+    }
+
+    /** Call from onTokenPrivilegeWillExpire. No pending renewal may reopen a departed room. */
+    fun renewToken(callback: (Boolean) -> Unit) {
+        online?.renew(callback) ?: callback(false)
+    }
+
     override fun joinAudio(config: CatRtcSessionConfig, callback: (Int) -> Unit) {
         joinInternal(config, is1v1 = true, callback = callback)
     }
@@ -427,10 +437,14 @@ class CatRtcDualEngineRouter(
         dispatch(newConfig, true, role, micMuted, callback ?: {})
     }
 
+    private var appId: String? = null
+    private var mediaRoomId: String? = null
+
     private fun dispatch(
         config: CatRtcSessionConfig, switching: Boolean, role: CatRole, micMuted: Boolean, done: (Int) -> Unit
     ) {
-        val sameSession = room == config.roomId && user == config.uid
+        val sameSession = room == config.roomId && user == config.uid &&
+            appId == config.appId && mediaRoomId == config.mediaRoomId
         val sameVersion = config.routeVersion > 0 && config.routeVersion == routeVersion
         val stale = sameSession && (config.routeVersion < routeVersion ||
             (sameVersion && config.provider != activeProvider))
@@ -453,6 +467,8 @@ class CatRtcDualEngineRouter(
             joined = false
             activeProvider = config.provider
             room = config.roomId
+            appId = config.appId
+            mediaRoomId = config.mediaRoomId
             user = config.uid
             routeVersion = config.routeVersion
             val next = currentEngine

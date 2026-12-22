@@ -332,9 +332,57 @@ internal class CatRoomTransport(
         }
     }
 
+    private var joinAttempt = 0L
+
+    fun joinApp(roomId: String, callback: (Int) -> Unit) {
+        main.launch {
+            val client = gateway
+            if (client?.appId == null || current != null) {
+                callback(CatErrorCode.ENGINE_UNINITIALIZED)
+                return@launch
+            }
+            val attempt = ++joinAttempt
+            val fresh = try {
+                withContext(Dispatchers.IO) { client.fetchTokenSession(roomId) }
+            } catch (_: Exception) {
+                callback(CatErrorCode.TOKEN_EXPIRED)
+                return@launch
+            }
+            if (attempt == joinAttempt) join(fresh, true, callback)
+            else callback(CatErrorCode.ENGINE_UNINITIALIZED)
+        }
+    }
+
+    fun renew(callback: (Boolean) -> Unit) {
+        main.launch {
+            val s = current
+            val client = gateway
+            if (client?.appId == null || s == null || !s.ready || !s.media || s.recovering) {
+                callback(false)
+                return@launch
+            }
+            val before = s.config
+            val fresh = try {
+                withContext(Dispatchers.IO) { client.fetchTokenSession(before.roomId) }
+            } catch (_: Exception) {
+                callback(false)
+                return@launch
+            }
+            if (current !== s || !s.ready || s.recovering || s.config !== before ||
+                !RoomRecovery.matches(before, fresh) || before.routeVersion != fresh.routeVersion) {
+                callback(false)
+                return@launch
+            }
+            s.config = before.copy(token = fresh.token)
+            s.schedule()
+            callback(true)
+        }
+    }
+
     fun join(cfg: CatRtcSessionConfig, media: Boolean, callback: (Int) -> Unit) {
         main.launch {
-            if (current != null || cfg.provider != "catrtc" || cfg.uid.isBlank() ||
+            joinAttempt++
+            if (current != null || gateway?.owns(cfg) == false || !cfg.validMediaToken(cfg.token) || cfg.provider != "catrtc" || cfg.uid.isBlank() ||
                 cfg.roomId.isBlank() || cfg.wsUrl.isNullOrBlank() || cfg.token.isBlank() ||
                 (cfg.encryptionKey == null) != (cfg.encryptionSalt == null)) {
                 callback(CatErrorCode.ENGINE_UNINITIALIZED)
@@ -408,7 +456,7 @@ internal class CatRoomTransport(
             while (room.state == Room.State.CONNECTING || room.state == Room.State.RECONNECTING) delay(25)
         }
         currentCoroutineContext().ensureActive()
-        check(room.state == Room.State.CONNECTED && room.name == cfg.roomId &&
+        check(room.state == Room.State.CONNECTED && room.name == cfg.signalRoom &&
             room.localParticipant.identity?.value == cfg.uid)
     }
 
@@ -963,7 +1011,7 @@ internal class CatRoomTransport(
     fun updateToken(token: String) {
         main.launch {
             val s = current ?: return@launch
-            if (token.isNotBlank()) {
+            if (s.config.validMediaToken(token)) {
                 // LiveKit handles signaling refresh; gateway reports use the renewed bearer.
                 s.config = s.config.copy(token = token)
                 s.schedule()
@@ -1061,6 +1109,7 @@ internal class CatRoomTransport(
 
     fun leave(callback: (() -> Unit)?) {
         main.launch {
+            joinAttempt++
             current?.let(::close)
             callback?.invoke()
         }

@@ -9,7 +9,30 @@ import java.net.InetAddress
 import java.util.concurrent.CopyOnWriteArrayList
 
 class BusinessGatewayTest {
-    @Test fun fetchesFreshTicketForEachOperationAndUsesOnlySessionBearerForTelemetry() {
+    @Test fun fetchesFreshTicketForEachOperationAndUsesOnlySessionBearerForTelemetry() = exercise(false)
+
+    @Test fun applicationIdentitySurvivesExchangeRouteFallbackAndTelemetry() = exercise(true)
+
+    @Test fun refusesInvalidApplicationAndUnencryptedGateway() {
+        assertThrows(IllegalArgumentException::class.java) {
+            CatGatewayClient("http://gateway.example", "app10001", "me") { _, _ -> "a" }
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            CatGatewayClient("https://gateway.example", "invalid!", "me") { _, _ -> "a" }
+        }
+        val client = CatGatewayClient("https://gateway.example", "app10001", "me") { _, _ -> error("Unexpected exchange") }
+        assertThrows(IllegalArgumentException::class.java) { client.fetchRoute("other", "42") }
+    }
+
+    private fun exercise(application: Boolean) {
+        val app = "app10001"
+        val physical = "app10001:42"
+        val claims = JSONObject().put("app_id", app).put("room_id", "42").put("sub", "me")
+            .put("video", JSONObject().put("room", physical).put("roomJoin", true))
+            .put("exp", System.currentTimeMillis() / 1000 + 3600)
+        val jwt = "e30." + java.util.Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(claims.toString().toByteArray()) + ".test"
+        val apps = CopyOnWriteArrayList<String?>()
         val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
         val headers = CopyOnWriteArrayList<String>()
         val reports = CopyOnWriteArrayList<JSONObject>()
@@ -24,14 +47,16 @@ class BusinessGatewayTest {
                         .associate { it.substringBefore(':').lowercase() to it.substringAfter(':').trim() }
                     val length = fields["content-length"]?.toInt() ?: 0
                     val body = CharArray(length) { reader.read().toChar() }
+                    apps.add(fields["x-catrtc-app-id"])
                     val auth = fields["authorization"]
                     val id = fields["x-keke-uid"]
                     headers.add("$operation $method $auth $id")
                     if (method == "POST") reports.add(JSONObject(String(body)))
                     val data = JSONObject().put("room_id", "42").put("uid", "me").put("provider", "catrtc")
                         .put("route_version", 5000000000L).put("token", "rtc")
+                    if (application) data.put("app_id", app).put("media_room_id", physical).put("token", jwt)
                     if (operation == "token") data.put("catrtc_config",JSONObject()
-                        .put("region","west").put("node_id","node-a"))
+                        .put("ws_url","wss://media.example").put("region","west").put("node_id","node-a"))
                     if (operation == "telemetry") data.put("rejoin_required",true)
                     val bytes = JSONObject().put("code", 0).put("data", data).toString().toByteArray()
                     val response = "HTTP/1.1 200 OK\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
@@ -41,7 +66,13 @@ class BusinessGatewayTest {
         }
         try {
             var number = 0
-            val client = CatGatewayClient("http://127.0.0.1:${server.localPort}") { "biz${++number}" }
+            val base = "http://127.0.0.1:" + server.localPort
+            val client = if (!application) CatGatewayClient(base) { "biz" + (++number) }
+            else CatGatewayClient(base, app, "me", allowInsecureDevelopment = true) { user, room ->
+                assertEquals("me", user)
+                assertEquals("42", room)
+                "biz" + (++number)
+            }
             val cfg = client.fetchTokenSession("me", "42", deviceModel = "model", osVersion = "35", preferredRegion = " west ")
             assertEquals(5000000000L, cfg.routeVersion)
             assertFalse(cfg.stereoSupported)
@@ -58,8 +89,21 @@ class BusinessGatewayTest {
             assertEquals(1L, reports.last().getLong("sample_seq"))
             for (key in listOf("region", "node_id","route_version","preferred_region"))
                 assertFalse(reports.last().has(key))
-            assertEquals(listOf("token POST Bearer biz1 null", "route GET Bearer biz2 null",
-                "fallback POST Bearer biz3 null", "telemetry POST Bearer rtc me"), headers)
+            val expected = if (application) "me" else "null"
+            assertEquals(listOf("token POST Bearer biz1 $expected", "route GET Bearer biz2 $expected",
+                "fallback POST Bearer biz3 $expected", "telemetry POST Bearer " + cfg.token + " me"), headers)
+            assertEquals(List(4) { if (application) app else null }, apps)
+            if (application) {
+                assertEquals(physical, cfg.signalRoom)
+                assertEquals("42", reports.last().getString("room_id"))
+                assertFalse(cfg.copy(appId = "app10002").validMediaToken(jwt))
+                assertFalse(cfg.copy(mediaRoomId = "42").validMediaToken(jwt))
+                assertFalse(cfg.copy(uid = "another").validMediaToken(jwt))
+                assertFalse(RoomRecovery.matches(cfg, cfg.copy(appId = "app10002")))
+                assertThrows(IllegalStateException::class.java) {
+                    client.reportTelemetry(cfg.copy(appId = "app10002"), "leave", null)
+                }
+            }
             assertThrows(IllegalArgumentException::class.java) {
                 client.fetchTokenSession("me", "42", deviceModel = "model", osVersion = "35", developmentSeat = true)
             }

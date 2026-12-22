@@ -29,7 +29,8 @@ internal class RoomRecovery(
     companion object {
         const val WINDOW_MS = 30_000L
         fun matches(old: CatRtcSessionConfig, fresh: CatRtcSessionConfig): Boolean =
-            fresh.provider == "catrtc" && old.uid == fresh.uid && old.roomId == fresh.roomId &&
+            old.appId == fresh.appId && old.mediaRoomId == fresh.mediaRoomId &&
+                fresh.provider == "catrtc" && old.uid == fresh.uid && old.roomId == fresh.roomId &&
                 fresh.routeVersion >= old.routeVersion && !fresh.wsUrl.isNullOrBlank() && fresh.token.isNotBlank() &&
                 (old.encryptionKey == null || fresh.encryptionKey != null)
 

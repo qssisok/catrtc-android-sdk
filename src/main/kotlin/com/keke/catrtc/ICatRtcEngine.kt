@@ -36,8 +36,12 @@ data class CatRtcSessionConfig(
     val routeVersion: Long = 0L,
     val stereoSupported: Boolean = false,
     val region: String? = null,
-    val nodeId: String? = null
-)
+    val nodeId: String? = null,
+    val appId: String? = null,
+    val mediaRoomId: String? = null
+) {
+    internal val signalRoom: String get() = mediaRoomId ?: roomId
+}
 
 data class CatSpeakerVolume(val uid: String, val volume: Int)
 
