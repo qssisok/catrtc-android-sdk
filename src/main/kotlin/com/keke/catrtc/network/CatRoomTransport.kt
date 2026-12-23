@@ -78,11 +78,11 @@ internal class CatRoomTransport(
         return true
     }
 
-    private var upload: Job? = null
     private data class BoundAudio(val uid: String, val meter: PcmMeter)
 
     private inner class Session(var config: CatRtcSessionConfig, val media: Boolean) {
         val quality = CallQuality()
+        val reports by lazy { TelemetryOutbox(main, SystemClock::elapsedRealtime) }
         val startup = PublicationStartup()
         val continuity = AudioContinuity(SystemClock::elapsedRealtime)
         var migration: Job? = null
@@ -1054,7 +1054,7 @@ internal class CatRoomTransport(
                 } else null
                 // Queue the observed timeout once, even behind an in-flight upload.
                 // Both the wait value and the retry use this exact sample timestamp.
-                enqueue(s, "stats", snap, preserve = action != null)
+                enqueue(s, "stats", snap)
                 onSample(snap)
                 for (remote in snap.remoteAudio) {
                     if (current !== s || s.room !== room) break
@@ -1072,21 +1072,19 @@ internal class CatRoomTransport(
         }
     }
 
-    private fun enqueue(s: Session, event: String, sample: CatMediaSample?, preserve: Boolean = false) {
+    private fun enqueue(s: Session, event: String, sample: CatMediaSample?) {
         val progress = s.quality.next(gateway?.telemetryCarrier)
         sample?.callProgress = progress
         val client = gateway ?: return
-        if (event == "stats" && !preserve && upload?.isActive == true) return
         val cfg = s.config
         val source = s.room
-        val last = upload
-        upload = main.launch(Dispatchers.IO) {
-            last?.join()
-            val requested = runCatching { client.reportTelemetry(cfg, event, sample, progress) }.getOrDefault(false)
+        s.reports.submit { delivery ->
+            val requested = client.reportTelemetry(cfg, event, sample, progress, delivery)
             if (requested && source != null && event != "leave") {
                 withContext(Dispatchers.Main) { requestMigration(s, source, cfg, client) }
             }
         }
+        if (event == "leave") s.reports.finish()
     }
 
     private fun close(s: Session) {

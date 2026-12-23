@@ -176,7 +176,7 @@ jobs:
           fi
           cp "repository/$root/"*.aar .
           sha256sum *.aar *.zip > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" *.aar *.zip SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag "${release_args[@]}" --title "CatRTC Android $GITHUB_REF_NAME" --notes "Android SDK 1.7.0 binds AppID and UID to server-issued join tickets. Join and renew from a room ID, keep telemetry scoped to the application, and use logical room IDs across iOS, Android and Windows. Recover after an offline disconnect even when a prior media repair just completed. Rebuild the host and keep AppSecret on the application server. See README for integration and migration."
+          gh release create "$GITHUB_REF_NAME" *.aar *.zip SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag "${release_args[@]}" --title "CatRTC Android $GITHUB_REF_NAME" --notes "Android SDK 1.8.0 for Android 8+ ARM devices. Protects audio during extreme retransmission pressure and sender ICE delay, recovers on fresh loss feedback, and queues ordered telemetry retries without blocking capture or playback. See the README for upgrade and replay limits."
           cd repository
           for f in "$root"/*.{aar,pom,jar,module}; do
             curl --fail --retry 2 -u "$GITHUB_ACTOR:$GH_TOKEN" --upload-file "$f" "https://maven.pkg.github.com/$GITHUB_REPOSITORY/$f"

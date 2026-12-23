@@ -367,7 +367,10 @@ internal class CatMediaStatistics(
             sender?.n("ssrc")?.let { sender.id + "/" + it }, sender?.timestampUs,
             sender?.n("retransmittedBytesSent")?.toLong()
         )
-        val state = publication?.observe(report, txRate, retransmit)
+        val uploadPairs = up.mapNotNull { it.members["selectedCandidatePairId"] }.toSet()
+        val uploadRtt = up.filter { it.type == "candidate-pair" && it.id in uploadPairs }
+            .mapNotNull { ms(it.n("currentRoundTripTime")) }.maxOrNull()
+        val state = publication?.observe(report, txRate, retransmit, uploadRtt)
         val fresh = publication?.freshFeedback == true
         val selected = (up + down).mapNotNull { it.members["selectedCandidatePairId"] }.toSet()
         val rtt = (up + down).filter { it.type == "candidate-pair" && it.id in selected }

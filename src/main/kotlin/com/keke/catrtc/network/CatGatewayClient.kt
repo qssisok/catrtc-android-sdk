@@ -178,17 +178,22 @@ class CatGatewayClient private constructor(
 
     internal fun reportTelemetry(
         session: CatRtcSessionConfig, event: String, sample: com.keke.catrtc.CatMediaSample?,
-        progress: CallProgress? = sample?.callProgress
+        progress: CallProgress? = sample?.callProgress,
+        delivery: TelemetryOutbox.Delivery? = null
     ): Boolean {
         check(owns(session)) { "Mismatched telemetry application" }
         val body = sample?.toJson() ?: JSONObject()
         if (sample == null) progress?.write(body)
+        delivery?.let {
+            body.put("sampled_at_ms", it.sampledAtMs).put("upload_attempt", it.attempt)
+                .put("replayed", it.replayed)
+        }
         body.put("room_id", session.roomId).put("uid", session.uid).put("event", event)
             .put("platform", "android").put("device_model", android.os.Build.MODEL)
             .put("os_version", android.os.Build.VERSION.RELEASE)
             .put("audio_profile", session.audioProfile.wireValue)
         val headers = mapOf("X-Keke-UID" to session.uid, "Authorization" to "Bearer " + session.token)
-        val response = request(baseUrl.trimEnd('/') + "/v2/rtc/telemetry", body.toString(), headers)
+        val response = request(baseUrl.trimEnd('/') + "/v2/rtc/telemetry", body.toString(), headers, telemetry = true)
         val reply = JSONObject(response)
         check(reply.optInt("code", -1) == 0) { "Telemetry rejected" }
         return reply.optJSONObject("data")?.opt("rejoin_required") == true
@@ -244,19 +249,20 @@ class CatGatewayClient private constructor(
         }
     }
 
-    private fun request(endpoint: String, jsonBody: String?, headers: Map<String, String>): String {
+    private fun request(endpoint: String, jsonBody: String?, headers: Map<String, String>, telemetry: Boolean = false): String {
         val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
             instanceFollowRedirects = false
             if (appId != null) setRequestProperty("X-CatRTC-App-ID", appId)
             requestMethod = if (jsonBody == null) "GET" else "POST"
-            connectTimeout = 4_000
-            readTimeout = 4_000
+            connectTimeout = if (telemetry) 1_500 else 4_000
+            readTimeout = if (telemetry) 2_000 else 4_000
             doOutput = jsonBody != null
             setRequestProperty("Content-Type", "application/json; charset=utf-8")
             headers.forEach { (k, v) -> setRequestProperty(k, v) }
         }
         return try {
             if (jsonBody != null) conn.outputStream.use { it.write(jsonBody.toByteArray(Charsets.UTF_8)) }
+            if (telemetry && conn.responseCode !in 200..299) throw TelemetryOutbox.HttpFailure(conn.responseCode)
             check(conn.responseCode in 200..299) { "Gateway HTTP ${conn.responseCode}" }
             val stream = conn.inputStream
             stream.bufferedReader(Charsets.UTF_8).use { it.readText() }

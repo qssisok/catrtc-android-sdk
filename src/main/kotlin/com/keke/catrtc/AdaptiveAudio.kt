@@ -55,7 +55,8 @@ internal class AudioBudget(
         return true
     }
 
-    fun observe(report: UplinkReport?, txKbps: Double? = null, retransmitKbps: Double? = null): String? {
+    fun observe(report: UplinkReport?, txKbps: Double? = null, retransmitKbps: Double? = null,
+                senderIceRttMs: Int? = null): String? {
         freshFeedback = report != null && accept(report)
         // Both byte deltas must belong to the same active outbound SSRC and time window.
         // They can advance even when the remote RTCP report is unchanged.
@@ -64,6 +65,8 @@ internal class AudioBudget(
         moderateRtx = if (ratio != null && ratio >= 0.18) moderateRtx + 1 else 0
         severeRtx = if (ratio != null && ratio >= 0.25) severeRtx + 1 else 0
         val pressure = when {
+            ratio != null && ratio >= 0.4 -> 2
+            txKbps != null && txKbps.isFinite() && txKbps > 0 && senderIceRttMs != null && senderIceRttMs >= 500 -> 2
             severeRtx >= 2 -> 2
             moderateRtx >= 2 -> 1
             else -> 0
@@ -73,7 +76,7 @@ internal class AudioBudget(
             level = maxOf(level, pressure)
         }
         val hold = guarded && ratio != null && ratio >= 0.08
-        if (hold) healthy = 0
+        if (hold || pressure > 0) healthy = 0
         val loss = report?.lossPct?.takeIf { freshFeedback && it in 0.0..100.0 }
         val rtt = report?.rttMs?.takeIf { freshFeedback && it >= 0 }
         when {
@@ -88,7 +91,7 @@ internal class AudioBudget(
             }
             loss != null -> {
                 strained = 0
-                if (!hold && ++healthy >= 6) {
+                if (!hold && pressure == 0 && ++healthy >= 6) {
                     level = maxOf(0, level - 1)
                     if (level == 0) guarded = false
                     healthy = 0
