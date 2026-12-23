@@ -19,6 +19,19 @@ internal class RoomRecovery(
     private enum class State { ACTIVE, OFFLINE, CLOSED }
     private val state = AtomicReference(State.ACTIVE)
 
+    // Main-thread state, scoped to this connection. Muting is not a seat revocation.
+    private var publishedMic = false
+    private var revokedAfterPublication = false
+
+    fun microphoneRevoked() { if (publishedMic) revokedAfterPublication = true }
+
+    fun microphonePublished(encrypted: Boolean): Boolean {
+        val reseated = encrypted && revokedAfterPublication
+        publishedMic = true
+        revokedAfterPublication = false
+        return reseated
+    }
+
     override fun getNextRetryDelay(context: ReconnectContext): Duration? {
         if (!offline()) return native.getNextRetryDelay(context)
         state.compareAndSet(State.ACTIVE, State.OFFLINE)

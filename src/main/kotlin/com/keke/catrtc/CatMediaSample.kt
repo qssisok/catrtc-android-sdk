@@ -256,6 +256,18 @@ internal fun currentSenderFeedback(stats: List<RTCStats>, startedUs: Double): RT
     }.maxByOrNull { it.timestampUs }
 }
 
+/** A completed sender-scoped report with no RTP differs from a failed stats query. */
+internal class SenderReading(stats: List<RTCStats>?) {
+    val sender = stats?.singleOrNull { it.type == "outbound-rtp" && it.audio() && it.members["active"] != false }
+    private val missing = stats?.none { it.type == "outbound-rtp" && it.audio() } == true
+
+    fun noPacketsSince(startedUs: Double): Boolean {
+        val s = sender ?: return missing
+        return s.timestampUs.isFinite() && s.timestampUs > startedUs && s.n("ssrc") != null &&
+            s.n("packetsSent")?.toLong() == 0L
+    }
+}
+
 internal class CatMediaStatistics(
     context: Context, private val mixer: StageAudio? = null,
     private val frame: (AudioContinuity.Side) -> Unit = {}, onStereoChanged: () -> Unit = {}
@@ -274,11 +286,10 @@ internal class CatMediaStatistics(
     }
     val mic = PcmMeter { frame(AudioContinuity.Side.CAPTURE) }
     var budget: AudioBudget? = null
-    var currentSender: RTCStats? = null
+    var currentSender = SenderReading(null)
         private set
 
-    suspend fun probeSender(room: Room, mic: LocalAudioTrack): RTCStats? =
-        report(room, mic).singleOrNull { it.type == "outbound-rtp" && it.audio() && it.members["active"] != false }
+    suspend fun probeSender(room: Room, mic: LocalAudioTrack) = SenderReading(report(room, mic))
 
     private val concealment = ConcealmentWindow()
     private val emitted = ConcealmentWindow()
@@ -289,7 +300,7 @@ internal class CatMediaStatistics(
     private val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val network = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
-    private suspend fun report(room: Room, senderTrack: LocalAudioTrack? = null): List<RTCStats> {
+    private suspend fun report(room: Room, senderTrack: LocalAudioTrack? = null): List<RTCStats>? {
         val result = CompletableDeferred<RTCStatsReport?>()
         try {
             // LiveKit binds LocalAudioTrack.getRTCStats to PeerConnection.getStats(sender).
@@ -297,9 +308,9 @@ internal class CatMediaStatistics(
             else room.getSubscriberRTCStats { result.complete(it) }
         } catch (_: IllegalStateException) {
             // The publication may have been withdrawn while dispatching.
-            return emptyList()
+            return null
         }
-        return withTimeoutOrNull(700) { result.await() }?.statsMap?.values?.toList().orEmpty()
+        return withTimeoutOrNull(700) { result.await() }?.statsMap?.values?.toList()
     }
 
     private fun counters(stats: List<RTCStats>, outbound: Boolean): Map<String, RtpWindow.Counter> {
@@ -352,17 +363,18 @@ internal class CatMediaStatistics(
     ) = coroutineScope {
         val publication = budget
         val outbound = async {
-            if (sending && microphone != null && publication != null) report(room, microphone) else emptyList()
+            if (sending && microphone != null && publication != null) report(room, microphone) else null
         }
         val inbound = async { if (receiving) report(room) else emptyList() }
-        val down = inbound.await()
-        val up = outbound.await().takeIf { publication === budget }.orEmpty()
+        val down = inbound.await().orEmpty()
+        val scoped = outbound.await()?.takeIf { publication === budget }
+        val up = scoped.orEmpty()
         val txRate = tx.sample(counters(up, true)).first
         val (rxRate, loss) = rx.sample(counters(down, false))
         val feedback = publication?.let { currentSenderFeedback(up, it.startedUs) }
         val report = feedback?.let { senderFeedback(it) }
-        val sender = up.singleOrNull { it.type == "outbound-rtp" && it.audio() && it.members["active"] != false }
-        currentSender = sender
+        currentSender = SenderReading(scoped)
+        val sender = currentSender.sender
         val retransmit = publication?.retransmissions?.sample(
             sender?.n("ssrc")?.let { sender.id + "/" + it }, sender?.timestampUs,
             sender?.n("retransmittedBytesSent")?.toLong()

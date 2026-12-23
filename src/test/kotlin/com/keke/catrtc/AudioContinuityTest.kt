@@ -30,6 +30,22 @@ class AudioContinuityTest {
         assertEquals("healthy", monitor.take().health)
     }
 
+    @Test fun recheckRequiresALiveCaptureAndHealthyScheduler() {
+        tick()
+        assertFalse(monitor.captureSteady())
+        frame(CAPTURE)
+        assertTrue(monitor.captureSteady())
+        repeat(3) { tick() }
+        assertFalse(monitor.captureSteady())
+        frame(CAPTURE)
+        assertTrue(monitor.captureSteady())
+        now += 500
+        frame(CAPTURE)
+        assertFalse(monitor.captureSteady())
+        monitor.disconnected()
+        assertFalse(monitor.captureSteady())
+    }
+
     @Test fun connectionSetupIsNotSchedulerLag() {
         now += 5_000
         monitor.start()

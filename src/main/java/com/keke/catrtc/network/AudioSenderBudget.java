@@ -1,6 +1,8 @@
 package com.keke.catrtc.network;
 
+import io.livekit.android.room.Transport;
 import io.livekit.android.room.track.LocalAudioTrack;
+import livekit.org.webrtc.PeerConnection;
 import livekit.org.webrtc.RtpParameters;
 import livekit.org.webrtc.RtpSender;
 
@@ -11,6 +13,16 @@ import livekit.org.webrtc.RtpSender;
  */
 final class AudioSenderBudget {
     private AudioSenderBudget() {}
+
+    // Keep LiveKit's JVM module names in this adapter. withPeerConnection
+    // dispatches the read on the RTC thread and skips a disposed connection.
+    static final PendingOfferProbe OFFER = (room, continuation) -> {
+        Transport transport = room.getEngine$livekit_android_sdk_release().getTransport$livekit_android_sdk_release();
+        if (transport == null || transport.getPublisher() != transport.getSubscriber()) return false;
+        return transport.getPublisher().withPeerConnection((pc, ignored) ->
+                pc.connectionState() == PeerConnection.PeerConnectionState.CONNECTED &&
+                        pc.signalingState() == PeerConnection.SignalingState.HAVE_LOCAL_OFFER, continuation);
+    };
 
     static Integer apply(LocalAudioTrack track, int kbps) {
         try {

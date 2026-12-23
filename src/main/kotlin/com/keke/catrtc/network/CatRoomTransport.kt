@@ -28,6 +28,21 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlin.math.roundToInt
 
+internal fun interface PendingOfferProbe {
+    suspend fun pending(room: Room): Boolean?
+}
+
+private suspend fun waitingForAnswer(room: Room): Boolean = try {
+    withTimeoutOrNull(250) { AudioSenderBudget.OFFER.pending(room) } == true
+} catch (e: CancellationException) {
+    throw e
+} catch (_: Exception) {
+    false
+} catch (_: LinkageError) {
+    // A different LiveKit JVM API disables only the early check.
+    false
+}
+
 // apply callbacks mutate 'known'. A callback may synchronously leave the room.
 internal inline fun <T> syncRemoteSet(
     known: Set<T>, snapshot: Set<T>, active: () -> Boolean, remove: (T) -> Unit, add: (T) -> Unit
@@ -533,10 +548,15 @@ internal class CatRoomTransport(
 
     private fun requestMigration(
         s: Session, old: Room, cfg: CatRtcSessionConfig, client: CatGatewayClient,
-        stalled: AudioContinuity.Side? = null, startupMic: LocalAudioTrack? = null
+        stalled: AudioContinuity.Side? = null, startupMic: LocalAudioTrack? = null, verifyReseat: Boolean = false
     ) {
         val intent = s.intent
-        fun active() = current === s && s.ready && !s.recovering && s.room === old && s.config === cfg
+        val network = if (verifyReseat) context.getSystemService(ConnectivityManager::class.java) else null
+        val originalNetwork = network?.activeNetwork
+        fun active() = current === s && s.ready && !s.recovering && s.room === old && s.config === cfg &&
+            (!verifyReseat || (originalNetwork != null && originalNetwork == network.activeNetwork &&
+                s.intent == intent && startupMic != null && expectsSender(s, old, startupMic) &&
+                !s.voiceMuted && s.continuity.captureSteady()))
         if (!active() || s.migration?.isActive == true) return
         s.migration = s.scope.launch {
             // Wait for an authoritative ticket before interrupting a healthy room.
@@ -549,15 +569,17 @@ internal class CatRoomTransport(
                 return@launch // the next telemetry acknowledgement may request a retry
             }
             if (!active() || !verifyRoute(s, CatRoomRoute(fresh.roomId, fresh.provider, fresh.routeVersion))) return@launch
-            if (RoomRecovery.migration(cfg, fresh)) {
+            if (!verifyReseat && RoomRecovery.migration(cfg, fresh)) {
                 recover(s, old, client, fresh)
             } else if (startupMic != null && intent == s.intent && RoomRecovery.matches(cfg, fresh) &&
                 expectsSender(s, old, startupMic)) {
                 // A server grant can arrive after media, focus or seat state changed.
                 val counter = s.meters.probeSender(old, startupMic)
+                val pending = verifyReseat && active() && waitingForAnswer(old)
                 if (!active() || intent != s.intent || !expectsSender(s, old, startupMic)) return@launch
-                s.startup.observe(counter)
-                if (s.startup.waiting(SystemClock.elapsedRealtime()) != null) {
+                s.startup.observe(counter.sender)
+                if (s.startup.waiting(SystemClock.elapsedRealtime()) != null &&
+                    (!verifyReseat || s.startup.confirmReseat(counter, pending))) {
                     recover(s, old, client, fresh)
                 }
             } else if (stalled != null && intent == s.intent && RoomRecovery.matches(cfg, fresh) &&
@@ -669,6 +691,7 @@ internal class CatRoomTransport(
             }
             is RoomEvent.ParticipantPermissionsChanged -> if (e.participant === room.localParticipant &&
                 !s.allowed(e.newPermissions)) {
+                (room.reconnectPolicy as? RoomRecovery)?.microphoneRevoked()
                 s.role = CatRole.AUDIENCE
                 stop(s, true)
             }
@@ -934,7 +957,11 @@ internal class CatRoomTransport(
                             // The same SSRC can outlive mute/resume. Android WebRTC
                             // timestamps RTCP reports in Unix microseconds.
                             s.meters.budget = AudioBudget(s.config.audioProfile, System.currentTimeMillis() * 1000.0)
-                            if (s.media) s.startup.start(SystemClock.elapsedRealtime(), s.meters.budget!!.startedUs)
+                            if (s.media) {
+                                val reseated = (room.reconnectPolicy as? RoomRecovery)
+                                    ?.microphonePublished(s.config.encryptionKey != null) == true
+                                s.startup.start(SystemClock.elapsedRealtime(), s.meters.budget!!.startedUs, reseated)
+                            }
                             AudioSenderBudget.apply(mic, s.config.audioProfile.ceilingKbps)
                             if (s.media) mic.setAudioBufferCallback(s.meters.speech.capture)
                             if (s.media && mic.options.echoCancellation) mic.addSink(s.meters.speech.input)
@@ -1033,6 +1060,10 @@ internal class CatRoomTransport(
             val ticket = s.intent
             val snap = s.meters.sample(room, s.role, s.sending(), listening, s.media, s::incoming, s.playback,
                 s.sending() && !s.voiceMuted, s.mic?.options?.echoCancellation, s.mic)
+            if (current !== s || s.room !== room || ticket != s.intent) continue
+            if (s.media) snap.continuity = s.continuity.take()
+            val pending = gateway != null && s.startup.shouldCheck(s.meters.currentSender, snap) &&
+                waitingForAnswer(room)
             if (current === s && s.room === room && ticket == s.intent && snap.role == s.role &&
                 snap.muted == (!s.sending() || s.voiceMuted)) {
                 val mic = s.mic
@@ -1041,16 +1072,14 @@ internal class CatRoomTransport(
                     snap.txTargetKbps = AudioSenderBudget.apply(mic, budget.kbps)
                     if (snap.nsEnabled == null && (s.voiceMuted || snap.captureLevel != null)) snap.nsEnabled = !s.voiceMuted && mic.options.noiseSuppression
                 }
-                if (s.media) snap.continuity = s.continuity.take()
                 val now = SystemClock.elapsedRealtime()
                 val action = if (mic != null && expectsSender(s, room, mic)) {
-                    s.startup.observe(s.meters.currentSender)
+                    s.startup.observe(s.meters.currentSender.sender)
                     snap.publishWaitMs = s.startup.waiting(now)
-                    if (snap.publishWaitMs != null && s.migration?.isActive != true &&
+                    val canRepair = snap.publishWaitMs != null && s.migration?.isActive != true &&
                         (snap.schedulerGapMs ?: 0L) < 250L &&
-                        context.getSystemService(ConnectivityManager::class.java)?.activeNetwork != null) {
-                        s.startup.next(now)
-                    } else null
+                        context.getSystemService(ConnectivityManager::class.java)?.activeNetwork != null
+                    s.startup.next(now, pending, canRepair)
                 } else null
                 // Queue the observed timeout once, even behind an in-flight upload.
                 // Both the wait value and the retry use this exact sample timestamp.
@@ -1061,8 +1090,9 @@ internal class CatRoomTransport(
                     onRemoteSample(remote)
                 }
                 if (action != null && mic != null && ticket == s.intent && expectsSender(s, room, mic)) {
-                    if (action == PublicationStartup.Action.REAUTHORIZE && gateway != null) {
-                        requestMigration(s, room, s.config, gateway, startupMic = mic)
+                    if (action != PublicationStartup.Action.EXHAUSTED && gateway != null) {
+                        requestMigration(s, room, s.config, gateway, startupMic = mic,
+                            verifyReseat = action == PublicationStartup.Action.VERIFY_RESEAT)
                     } else {
                         stop(s, true)
                         listener()?.onConnectionFatalError(CatErrorCode.ICE_MEDIA_FAILED, "audio_publish_timeout")

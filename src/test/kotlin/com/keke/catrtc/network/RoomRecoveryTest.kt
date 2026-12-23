@@ -26,6 +26,29 @@ class RoomRecoveryTest {
         }
     }
 
+    @Test fun onlyFirstEncryptedPublicationAfterActualRevocationIsEligible() {
+        val policy = RoomRecovery({ false })
+        policy.microphoneRevoked()
+        repeat(10) { assertFalse(policy.microphonePublished(true)) }
+        policy.microphoneRevoked()
+        assertTrue(policy.microphonePublished(true))
+        assertFalse(policy.microphonePublished(true))
+        policy.microphoneRevoked()
+        assertFalse(policy.microphonePublished(false))
+        assertFalse(policy.microphonePublished(true))
+        assertFalse(RoomRecovery({ false }).microphonePublished(true))
+    }
+
+    @Test fun replacementTicketCannotCrossAnAppOrPhysicalRoom() {
+        val old = session.copy(appId = "first", mediaRoomId = "first-123", routeVersion = 5)
+        val ticket = old.copy(token = "fresh")
+        assertTrue(RoomRecovery.matches(old, ticket))
+        assertFalse(RoomRecovery.matches(old, ticket.copy(appId = "second")))
+        assertFalse(RoomRecovery.matches(old, ticket.copy(mediaRoomId = "second-123")))
+        assertFalse(RoomRecovery.matches(old, ticket.copy(routeVersion = 4)))
+        assertFalse(RoomRecovery.matches(old, ticket.copy(encryptionKey = null)))
+    }
+
     @Test fun retainsNativePolicyWhileConnected() {
         val policy = RoomRecovery({ false })
         assertNotNull(policy.getNextRetryDelay(attempt))

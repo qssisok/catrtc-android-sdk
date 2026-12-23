@@ -124,6 +124,13 @@ internal class AudioContinuity(private val clock: () -> Long) {
         playout.arm(false, now)
     }
 
+    /** Check the actual last capture callback again after a potentially slow ticket request. */
+    @Synchronized fun captureSteady(): Boolean {
+        val now = clock()
+        return pending == null && now >= stableAfter && late(now) < LATE_MS &&
+            capture.last?.let { now - it in 0 until LATE_MS } == true
+    }
+
     @Synchronized fun take(): Sample {
         val now = clock()
         val lag = lateness?.let { maxOf(it, late(now)) }
