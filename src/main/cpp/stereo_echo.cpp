@@ -17,13 +17,15 @@ Java_com_keke_catrtc_StereoEcho_destroyFilter(JNIEnv *, jobject, jlong addr) {
 // of interleaved 48 kHz PCM. Only processed microphone samples are returned.
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_keke_catrtc_StereoEcho_cancelEcho(JNIEnv *env, jobject, jlong addr,
-                                         jshortArray microphone, jshortArray playout) {
+                                         jshortArray microphone, jshortArray playout,
+                                         jboolean echo, jboolean noise, jboolean music) {
     if (!addr || env->GetArrayLength(microphone) != CAT_VOICE_SAMPLES ||
         env->GetArrayLength(playout) != CAT_VOICE_SAMPLES) return JNI_FALSE;
     std::array<jshort, CAT_VOICE_SAMPLES> nearEnd, farEnd;
     env->GetShortArrayRegion(microphone, 0, CAT_VOICE_SAMPLES, nearEnd.data());
     env->GetShortArrayRegion(playout, 0, CAT_VOICE_SAMPLES, farEnd.data());
-    int neural = cat_voice_process(reinterpret_cast<CatVoiceDsp *>(addr), nearEnd.data(), farEnd.data());
+    int neural = cat_voice_process_scene(reinterpret_cast<CatVoiceDsp *>(addr), nearEnd.data(),
+                                         farEnd.data(), echo, noise, music);
     env->SetShortArrayRegion(microphone, 0, CAT_VOICE_SAMPLES, nearEnd.data());
     return neural ? JNI_TRUE : JNI_FALSE;
 }

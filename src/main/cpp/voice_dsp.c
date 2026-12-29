@@ -192,13 +192,18 @@ static float harmonic_confidence(float *x, const int16_t *pcm, int audible) {
 }
 
 int cat_voice_process(CatVoiceDsp *dsp, int16_t *mic, const int16_t *playout) {
+    return cat_voice_process_scene(dsp, mic, playout, 1, 1, 0);
+}
+
+int cat_voice_process_scene(CatVoiceDsp *dsp, int16_t *mic, const int16_t *playout,
+                            int echo_enabled, int noise_enabled, int music) {
     int neural = dsp->model[0] && dsp->model[1], inference = 0;
-    if (dsp->echo) {
+    if (echo_enabled && dsp->echo) {
         if (dsp->path) playout = path_reference(dsp->path, dsp->echo, mic, playout);
         speex_echo_cancellation(dsp->echo, mic, playout, dsp->clean);
         memcpy(mic, dsp->clean, sizeof(dsp->clean));
     }
-    if (dsp->ns[0]) {
+    if (noise_enabled && dsp->ns[0]) {
         // Follow the quiet floor quickly on decreases, slowly on increases.
         // Loud near-end speech gets an aligned dry path *after* echo removal.
         // The same 10 ms look-back and gain ramp serve both channels.
@@ -264,6 +269,9 @@ int cat_voice_process(CatVoiceDsp *dsp, int16_t *mic, const int16_t *playout) {
                 neural_gain = limit + voiced * (1.f - limit);
             }
         }
+        // Blend back only the aligned post-AEC signal. Both paths retain the
+        // same lookahead and the transition never changes the music bus clock.
+        if (music) voiced = fmaxf(voiced, .96f);
         float previous_mix = dsp->speech_mix;
         dsp->speech_mix += (voiced > previous_mix ? .9f : .08f) * (voiced - previous_mix);
         for (int i = 0; i < CAT_VOICE_FRAMES; ++i) {

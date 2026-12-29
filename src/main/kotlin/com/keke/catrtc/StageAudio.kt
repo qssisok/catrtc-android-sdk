@@ -35,7 +35,7 @@ internal class PcmSong private constructor(
     }
 
     companion object {
-        fun read(path: String): PcmSong {
+        fun read(path: String, maxBytes: Long = 64L shl 20): PcmSong {
             val file = File(path)
             require(file.isFile)
             return RandomAccessFile(file, "r").use { f ->
@@ -60,7 +60,7 @@ internal class PcmSong private constructor(
                             require(uint() == rate * channels * 2L && ushort() == channels * 2 && ushort() == 16)
                         }
                         0x64617461 -> { // data
-                            require(channels != 0 && size in 2..(64L shl 20) && size % (channels * 2) == 0L)
+                            require(channels != 0 && size in 2..maxBytes && size % (channels * 2) == 0L)
                             val bytes = ByteArray(size.toInt())
                             f.readFully(bytes)
                             return@use PcmSong(ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN), rate, channels)
@@ -147,6 +147,11 @@ internal class StageAudio(
     private var ear = false
     private var voiceEffect = CatVoiceEffect.ORIGINAL
     private var reverb = CatReverb.OFF
+    private var direct = false
+    @Synchronized fun setDirect(enable: Boolean) {
+        voice.clear()
+        direct = enable
+    }
     private var mixed = false
     private var stereoVoicePeak = -1.0
     @Synchronized fun takeVoiceLevel(): Int? {
@@ -200,7 +205,8 @@ internal class StageAudio(
 
     @Synchronized fun take() = CatMusicSample(
         if (song == null) "stopped" else if (paused || suspended) "paused" else "playing",
-        position(), localVolume, publishVolume, mixed, ear, voiceEffect, reverb, channels
+        position(), localVolume, publishVolume, mixed, ear,
+        if (direct) CatVoiceEffect.ORIGINAL else voiceEffect, if (direct) CatReverb.OFF else reverb, channels
     ).also { mixed = false; channels = null }
 
     /** A local-only song follows the output clock while full mute has stopped capture. */
@@ -224,7 +230,7 @@ internal class StageAudio(
         val sendGain = publishVolume / 100f
         val monitor = ear && microphone
         val send = music != null && sendGain > 0 && pcm != null
-        val effects = voiceEffect != CatVoiceEffect.ORIGINAL || reverb != CatReverb.OFF
+        val effects = !direct && (voiceEffect != CatVoiceEffect.ORIGINAL || reverb != CatReverb.OFF)
         if (planes == 1 && microphone && music == null && !effects && !monitor) return
         val base = pcm?.position() ?: 0
         var hasMusic = music != null
@@ -240,7 +246,7 @@ internal class StageAudio(
             if (j != index && pcm != null && microphone) {
                 val a = pcm.getFloat(offset)
                 val b = if (planes == 2) pcm.getFloat(offset + frames * 4) else a
-                v = voice.apply((a + b) / 65536f, voiceEffect, reverb)
+                v = if (effects) voice.apply((a + b) / 65536f, voiceEffect, reverb) else (a + b) / 65536f
                 left = if (effects) v else a / 32768f
                 right = if (effects) v else b / 32768f
                 power += .5 * (left * left + right * right)
@@ -280,5 +286,42 @@ internal class StageAudio(
         }
         if (planes == 2 && microphone) stereoVoicePeak = max(stereoVoicePeak, power / frames)
         if (routed) local(stereo, monitor)
+    }
+}
+
+
+/** Render-only effect bus. Never called by the publication mixer. */
+internal class LocalEffects {
+    private class Clip(val song: PcmSong, var repeats: Int, var gain: Float, var pos: Long = 0)
+    private val clips = mutableMapOf<String, Clip>()
+    @Synchronized fun active() = clips.isNotEmpty()
+    @Synchronized fun play(key: String, song: PcmSong, loops: Int, volume: Int): Boolean {
+        if (key.isBlank() || song.duration > 10000 || (key !in clips && clips.size >= 8)) return false
+        clips[key] = Clip(song, if (loops < 0) -1 else loops.coerceAtLeast(1) - 1, volume.coerceIn(0, 100) / 100f)
+        return true
+    }
+    @Synchronized fun volume(key: String, value: Int) { clips[key]?.gain = value.coerceIn(0, 100) / 100f }
+    @Synchronized fun stop(key: String) = clips.remove(key) != null
+    @Synchronized fun clear() { clips.clear() }
+
+    @Synchronized fun mix(samples: ShortArray) {
+        if (clips.isEmpty()) return
+        val iterator = clips.values.iterator()
+        while (iterator.hasNext()) {
+            val clip = iterator.next()
+            val song = clip.song
+            for (i in samples.indices step 2) {
+                for (c in 0..1) {
+                    val addition = song.value(clip.pos, c) * clip.gain * 32768f
+                    samples[i + c] = (samples[i + c] + addition).roundToInt().coerceIn(-32768, 32767).toShort()
+                }
+                clip.pos += song.rate
+                if (clip.pos >= song.end) {
+                    if (clip.repeats == 0) { iterator.remove(); break }
+                    if (clip.repeats > 0) clip.repeats--
+                    clip.pos -= song.end
+                }
+            }
+        }
     }
 }

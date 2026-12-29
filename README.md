@@ -1,6 +1,6 @@
 # CatRTC Android SDK
 
-**1.8.0 · Android 8.0+ · arm64-v8a / armeabi-v7a · JDK 17**
+**1.9.0 · Android 8.0+ · arm64-v8a / armeabi-v7a · JDK 17**
 
 用同一 AppID 下两个不同的 UID 加入同一语聊房，即可在 Android、iOS 和 Windows 之间收发语音。上麦后由用户控制麦克风，下麦后继续收听。网关与 SFU 由接入方部署。
 
@@ -33,11 +33,11 @@ android {
 }
 
 dependencies {
-    implementation("com.keke.catrtc:catrtc-android-sdk:1.8.0")
+    implementation("com.keke.catrtc:catrtc-android-sdk:1.9.0")
 }
 ~~~
 
-需要本地源时，从 [Android 发行页](https://github.com/qssisok/catrtc-android-sdk/releases/tag/v1.8.0) 下载 `catrtc-maven.zip`，按 SHA256SUMS 校验并解压至项目根目录的 catrtc-maven 文件夹。将第一个仓库的 URL 表达式替换为 `uri(rootDir.resolve("catrtc-maven"))`。第三方依赖仍从 Google Maven、Maven Central 和上述 JitPack 源获取。
+需要本地源时，从 [Android 发行页](https://github.com/qssisok/catrtc-android-sdk/releases/tag/v1.9.0) 下载 `catrtc-maven.zip`，按 SHA256SUMS 校验并解压至项目根目录的 catrtc-maven 文件夹。将第一个仓库的 URL 表达式替换为 `uri(rootDir.resolve("catrtc-maven"))`。第三方依赖仍从 Google Maven、Maven Central 和上述 JitPack 源获取。
 
 ## 语聊房接入
 
@@ -100,6 +100,9 @@ class RoomAudio(
 
     val music = MusicControls(rtc)
 
+    fun setSoundCardMode(mode: String) = rtc.setSoundCardMode(mode)
+    fun setAudio3A(aec: Boolean, ans: Boolean, agc: Boolean) = rtc.setAudio3A(aec, ans, agc)
+
     fun join(roomId: String, result: (Int) -> Unit) = rtc.joinRoom(roomId, result)
 
     fun renew(result: (Boolean) -> Unit) = rtc.renewToken(result)
@@ -135,6 +138,25 @@ class RoomAudio(
     fun leave(done: () -> Unit) = rtc.leaveChannel(done)
 }
 ~~~
+
+## 1.9.0 · 主播声卡
+
+从业务认可的上麦流程接入。申请媒体票时可在 `gateway.fetchTokenSession(uid, roomId, preferSoundCard = true)` 中请求声卡档。最终编码档位以网关返回为准。设备热插拔和下列接口都不会授予麦权，也不会改变用户的闭麦选择。
+
+| 选择 | 适用条件 |
+| --- | --- |
+| `rtc.setSoundCardMode("auto")` | 默认。声卡档且活动录音源为 USB 声卡或线路输入、媒体输出在有线或 USB 端点时，自动旁路软件处理。仅检测到 USB 耳机不自动直通。 |
+| `rtc.setSoundCardMode("direct")` | 外接设备已完成人声处理时使用，允许明确选择 USB 耳机。仍需确认外部录音和安全输出。关闭 SDK 的回声消除、降噪、增益、人声效果和软件耳返，建议用硬件监听。 |
+| `rtc.setSoundCardMode("processed")` | 声卡提供未经处理的麦克风输入时使用。处理人声后再混合 SDK 数字伴奏。 |
+
+- 手动请求直通不要求声卡档，仍需系统确认输入和输出。Android 无法判断外接声卡后端是否连接音箱、是否把返听混回上行。直通前请戴耳机并确认声卡的 Loopback 不包含房间回放。使用外接音箱或不确定接线时选 `processed` 并开启 AEC。切换设备时先闭麦，待路由稳定后再开麦。
+- 使用 `rtc.setAudio3A(aec = true, ans = true, agc = false)` 请求回声消除、降噪、自动增益。默认仅语音档自动增益。掉卡时退出直通，外放或输出路由未知时强制开启回声消除。受保护的声卡档默认开启降噪，即使旧网关曾为声卡直通下发关闭标记。两项设置按引擎保存，返回 true 表示接受请求。切换到另一名主播时请重新设置。
+- 软件参考来自播放器。持续周期信号会减轻人声降噪和增益，外放时检测到高能、持续的窄带反馈会做陷波。环境噪声、现场乐器和回声可能影响判定。SDK 直通无法绕过声卡自身、系统或编码器的处理。
+- 该功能用于 `joinRoomAudio`。Android 13 及以上查询媒体属性路由，Android 12 系列查询活动播放设备。Android 11 及以下或系统无法确定唯一活动路由时使用保护处理。不要让多个录音引擎同时采集。
+- 对照 `onMediaSample` 中 `soundCardMode`、`externalInput`、`soundCardDirect` 和 `aecEnabled`、`nsEnabled`、`agcEnabled`。查看 `musicDetected` 和 `feedbackSuppressed` 确认本期是否检测到周期信号和触发反馈抑制。没有处理采样时状态留空。
+- 在线 `playEffect(key, filePath, loops, volume)` 仅在本机媒体输出播放。要求本地 PCM16 WAV、8 至 48 kHz、单或双声道、最多 10 秒且 PCM 不超过 2 MiB。同时最多 8 个不同 key。负数循环次数表示持续播放，0 或 1 均播一次。同 key 替换上一条，调用 `setEffectVolume` 调整、`stopEffect` 停止。文件同步读取，建议在工作线程调用。返回 true 表示已加入本地播放队列。
+
+收到远端发布静音事件后，SDK 会清空该音轨未结算的电平和帧数。水晶球中远端音轨的 muted 仍表示本地屏蔽。仅关闭人声且继续发布伴奏时，解码电平可以非零。
 
 ## 1.8.0 弱网保护与水晶球补报
 
@@ -221,7 +243,7 @@ class RoomAudio(
 
 **人声处理**　双声道音乐档下，麦克风先通过独立回声消除，再进入本地降噪和音效处理，最后才混入左右伴奏。回声参考来自真实远端播放和本地伴奏。算法在最近的播放历史中检索主反射，连续确认清晰的时延变化后切换参考点并重建自适应滤波。双讲和有歧义的周期信号不会单独触发切换。设备路由变化、静音和撤麦时重置处理历史。
 
-降噪使用 [Xiph RNNoise v0.1](https://github.com/xiph/rnnoise/tree/v0.1) 内置模型和 SpeexDSP 频谱估计，结合谐波连续性、语音概率和噪声底保护近讲人声。两条处理支路共享一帧 10 ms 的对齐延迟。模型不可用时保留可用的传统降噪。语音和兼容单声道路径使用 WebRTC 回声消除，48 kHz 单声道处理可用时再单独处理人声。声卡直通绕过 3A，网关 `device3APolicy.aiNsLevel = 0` 关闭降噪。库的来源和本地修改见 [CMake 构建文件](src/main/cpp/CMakeLists.txt)，AAR 的 assets 包含两个第三方许可。
+降噪使用 [Xiph RNNoise v0.1](https://github.com/xiph/rnnoise/tree/v0.1) 内置模型和 SpeexDSP 频谱估计，结合谐波连续性、语音概率和噪声底保护近讲人声。两条处理支路共享一帧 10 ms 的对齐延迟。模型不可用时保留可用的传统降噪。语音和兼容单声道路径使用 WebRTC 回声消除，48 kHz 单声道处理可用时再单独处理人声。已确认的声卡直通绕过 3A。库的来源和本地修改见 [CMake 构建文件](src/main/cpp/CMakeLists.txt)，AAR 的 assets 包含两个第三方许可。
 
 运行 `sh src/test/cpp/run.sh` 可以复现受控音频测试，包括多次反射、32 → 290 → 58 ms 路径切换、近讲起音和持续双讲。它使用合成信号测量回声衰减、信号相关性和语音增益。实机扬声器、系统音效和非线性失真需要在目标设备另行复核。
 
@@ -272,7 +294,7 @@ class MusicControls(private val rtc: CatRtcEngineImpl) {
 
 1. 上行、下行和播放端点分别测量。`requestedChannels` 表示本地请求，`music?.txChannels` 是实际送编码的 PCM 声道数，`remoteAudio[i].rxChannels` 来自对应远端的解码回调，`playoutChannels` 来自 AudioTrack 的实际播放回调。缺省表示当期没有有效测量。两个声道也可能承载完全相同的样本，核验时应让源文件左右声道播放不同频率，并在对端分别测量两种频率的左右能量。
 2. 兼容 SFU 须在发布和更新名为 `catrtc-music-stereo` 的麦克风音轨时保留双声道设置。请求双声道但只能使用单声道时检查 `channelFallback`。旧网关缺少能力或明确不支持时为 `server`，设备、处理链或强制回声策略不支持时为 `capture`，双声道采集后实际协商为单声道时为 `negotiation`。用户主动选择单声道不算降级。采集链不可用时保留 WebRTC 单声道回声消除。重新建连会按新会话重新判断。
-3. 音乐档使用自动回声策略且双声道可用时，独立原生滤波器先处理麦克风，再混入左右伴奏。回声参考取自 WebRTC 实际播放 PCM 和已写入本地播放器的 PCM。不会在混合后的总线上重复做回声消除，混入音乐期间也不会对整个音乐总线降噪。单声道路径继续使用 WebRTC 消除回声，随后处理人声并混入伴奏。声卡直通和服务端明确关闭回声消除时不启用该处理。
+3. 音乐档使用自动回声策略且双声道可用时，独立原生滤波器先处理麦克风，再混入左右伴奏。回声参考取自 WebRTC 实际播放 PCM 和已写入本地播放器的 PCM。不会在混合后的总线上重复做回声消除，混入音乐期间也不会对整个音乐总线降噪。单声道路径继续使用 WebRTC 消除回声，随后处理人声并混入伴奏。外放保护优先于关闭回声消除的偏好。
 4. `captureLevel` 测量原始录音。双声道下 `audioLevel` 测量回声处理、变声和混响后的人声，不包含伴奏。独立原生路径的 `echoProcessedFrames` 是本周期通过滤波器的采样帧数，仅供本机诊断。麦克风单独静音时仍可处理被清零的采集帧。不能从框架音轨自身的回声开关推断整条链路的状态。
 5. WebRTC 的 Opus 立体声解码开关是进程级设置。此版在每次创建房间（含断网后重建、切换备用地址）前通过 `initializeFieldTrials` 启用 `WebRTC-Audio-OpusDecodeStereoByDefault`，保留所依赖 LiveKit 的默认选项。该入口已被 WebRTC 标记弃用。宿主若自行配置同一 WebRTC 库，或升级 LiveKit，请复测首进房、退房重进与断网重连后解码和实际播放的左右分离。
 6. 原生滤波器使用 [SpeexDSP 1.2.1](https://www.speex.org/downloads/) 的多通道回声消除模块。[许可](src/main/cpp/speexdsp/COPYING)随源码及 AAR 内的 `assets/catrtc-speexdsp-LICENSE.txt` 分发。支持 arm64-v8a、armeabi-v7a。开发机运行 `sh src/test/cpp/run.sh` 可检查合成延迟回声与双讲人声，仍需在目标设备上实测外放。
@@ -299,7 +321,7 @@ class MusicControls(private val rtc: CatRtcEngineImpl) {
 | 2004 | 服务端确认已切换引擎且未设置 onRoomRouteChanged 时通知宿主，重新查询房间路由和票据。 |
 | 2001 / 2002 | 分别检查入房连接和已建立的媒体连接，确认网关、地址、身份、网络和同房加密配置。 |
 
-语聊房使用 joinRoomAudio，使用媒体音量，申请 48 kHz。通过 AudioManager 的 MODE_NORMAL、活动播放的 USAGE_MEDIA 和当前音频设备核对实际路由。joinAudio 面向一对一通话。请勿同时运行其他录音引擎。Oboe 本地混音、音效和声卡控制暂未接入房间发布轨道。
+语聊房使用 joinRoomAudio，使用媒体音量，申请 48 kHz。通过 AudioManager 的 MODE_NORMAL、活动播放的 USAGE_MEDIA 和当前音频设备核对实际路由。joinAudio 面向一对一通话。请勿同时运行其他录音引擎。在线音效只在本地播放，声卡策略作用于人声采集。
 
 ### 如何排查有上行但对端无声
 

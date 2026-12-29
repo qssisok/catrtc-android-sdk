@@ -359,7 +359,12 @@ class CatRtcEngineImpl(
     fun enableInEarMonitoring(enable: Boolean): Boolean = online?.ear(enable) ?: false
     fun setInEarMonitoringVolume(volume: Int) { online?.earVolume(volume) }
 
+    override fun setSoundCardMode(mode: String): Boolean = online?.soundCardMode(mode) ?: false
+    override fun setAudio3A(aec: Boolean, ans: Boolean, agc: Boolean): Boolean =
+        online?.audio3A(Software3A(aec, ans, agc)) ?: false
+
     override fun playEffect(key: String, filePath: String, loops: Int, volume: Int): Boolean {
+        online?.let { return it.playEffect(key, filePath, loops, volume) }
         if (!isJoined || key.isBlank() || filePath.isBlank()) return false
         val clampedVol = volume.coerceIn(0, 100)
         val decoded = bgmPlayer.decodeShortEffectTo48kStereo(filePath) ?: return false
@@ -370,6 +375,7 @@ class CatRtcEngineImpl(
 
     override fun setEffectVolume(key: String, volume: Int) {
         val clamped = volume.coerceIn(0, 100)
+        online?.let { it.effectVolume(key, clamped); return }
         if (localEffects.containsKey(key)) {
             localEffects[key] = clamped
             oboeBridge.setEffectVolume(key, clamped)
@@ -377,6 +383,7 @@ class CatRtcEngineImpl(
     }
 
     override fun stopEffect(key: String) {
+        online?.let { it.stopEffect(key); return }
         localEffects.remove(key)
         oboeBridge.stopEffect(key)
     }

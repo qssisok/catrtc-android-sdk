@@ -177,6 +177,14 @@ static int test_bypass(void) {
     failed += cat_voice_process(dsp, &mic[0][0], &ref[0][0]);
     failed += memcmp(mic,ref,sizeof(mic)) != 0;
     cat_voice_destroy(dsp);
+    // Runtime bypass must preserve both channels even with filters allocated.
+    dsp = cat_voice_create(1, 3);
+    if (!dsp) return 1;
+    for (int frame=0; frame<30; ++frame) {
+        failed += cat_voice_process_scene(dsp, &mic[0][0], &ref[0][0], 0, 0, 0);
+        failed += memcmp(mic,ref,sizeof(mic)) != 0;
+    }
+    cat_voice_destroy(dsp);
     return failed;
 }
 

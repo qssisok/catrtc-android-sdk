@@ -277,4 +277,23 @@ class StageAudioTest {
         mixer.stop()
         assertFalse(mixer.onlyMusic())
     }
+
+    @Test fun effectsStayLocalAndStopAtExactLoopBoundary() {
+        val local = LocalEffects()
+        assertTrue(local.play("gift", song(ms = 10), 2, 100))
+        val block = ShortArray(960)
+        local.mix(block)
+        assertTrue(block.any { it.toInt() != 0 })
+        assertTrue(local.active())
+        local.volume("gift", 0)
+        block.fill(0)
+        local.mix(block)
+        assertFalse(local.active())
+        assertTrue(block.all { it.toInt() == 0 })
+        assertTrue(local.play("gift", song(), -1, 100))
+        mixer.gate(true, true)
+        assertTrue(post(2).all { it == 0f })
+        assertTrue(local.stop("gift"))
+        assertFalse(local.active())
+    }
 }

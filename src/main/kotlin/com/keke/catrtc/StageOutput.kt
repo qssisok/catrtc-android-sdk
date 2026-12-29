@@ -30,6 +30,19 @@ internal class StageOutput(context: Context, ended: () -> Unit) : AutoCloseable 
     @Volatile private var monitorRequested = false
     @Volatile var onPlayback: ((ShortArray) -> Unit)? = null
     val mixer = StageAudio(::enqueue, ended)
+    val effects = LocalEffects()
+
+    fun playEffect(key: String, path: String, loops: Int, volume: Int): Boolean {
+        if (closed || key.isBlank() || path.isBlank()) return false
+        val clip = try { PcmSong.read(path, 2L shl 20) } catch (_: Exception) { return false }
+        if (closed || !effects.play(key, clip, loops, volume)) return false
+        start()
+        return true
+    }
+
+    fun stopEffect(key: String) {
+        if (effects.stop(key)) flush()
+    }
     private val worker = lazy {
         Thread(::run, "CatRTC-LocalMix").apply { isDaemon = true; start() }
     }
@@ -79,7 +92,7 @@ internal class StageOutput(context: Context, ended: () -> Unit) : AutoCloseable 
         var seen = revision.get()
         try {
             while (!closed) {
-                if (!mixer.active() && !monitorRequested && pending.isEmpty()) {
+                if (!mixer.active() && !effects.active() && !monitorRequested && pending.isEmpty()) {
                     track?.release()
                     track = null
                     Thread.sleep(10)
@@ -106,6 +119,8 @@ internal class StageOutput(context: Context, ended: () -> Unit) : AutoCloseable 
                         continue
                     }
                     val samples = block?.samples ?: silence
+                    if (block == null) samples.fill(0)
+                    effects.mix(samples)
                     val written = sink.write(samples, 0, samples.size, AudioTrack.WRITE_BLOCKING)
                     if (written == samples.size) onPlayback?.invoke(samples)
                     if (written < 0) {
@@ -130,6 +145,7 @@ internal class StageOutput(context: Context, ended: () -> Unit) : AutoCloseable 
 
     override fun close() {
         closed = true
+        effects.clear()
         ear(false)
         mixer.gate(false, false)
         mixer.stop()

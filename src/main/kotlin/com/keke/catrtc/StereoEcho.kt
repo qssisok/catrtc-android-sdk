@@ -48,7 +48,7 @@ internal class StereoEcho private constructor(val echoEnabled: Boolean, private 
     val nsEnabled = noiseLevel > 0
     private external fun createFilter(echo: Boolean, noiseLevel: Int): Long
     private external fun destroyFilter(handle: Long)
-    private external fun cancelEcho(handle: Long, microphone: ShortArray, reference: ShortArray): Boolean
+    private external fun cancelEcho(handle: Long, microphone: ShortArray, reference: ShortArray, aec: Boolean, ns: Boolean, music: Boolean): Boolean
 
     private var handle = createFilter(echoEnabled, noiseLevel)
     val remote = RenderQueue()
@@ -84,25 +84,25 @@ internal class StereoEcho private constructor(val echoEnabled: Boolean, private 
         neural = 0
     }
 
-    private fun runFilter() {
+    private fun runFilter(aec: Boolean, ns: Boolean, music: Boolean) {
         dirty = true
-        if (cancelEcho(handle, microphone, reference)) neural += 480
+        if (cancelEcho(handle, microphone, reference, aec, ns, music)) neural += 480
         processed += 480
     }
 
     /** Mono post-processor receives float PCM after WebRTC AEC and before music. */
-    @Synchronized fun processMono(buffer: ByteBuffer) {
+    @Synchronized fun processMono(buffer: ByteBuffer, music: Boolean) {
         if (handle == 0L || buffer.isReadOnly || buffer.remaining() < 480 * 4) return
         for (i in 0 until 480) {
             val value = buffer.getFloat(buffer.position() + i * 4).toInt().coerceIn(-32768, 32767).toShort()
             microphone[2*i] = value
             microphone[2*i+1] = value
         }
-        runFilter()
+        runFilter(false, true, music)
         for (i in 0 until 480) buffer.putFloat(buffer.position() + i * 4, microphone[2*i].toFloat())
     }
 
-    @Synchronized fun process(buffer: ByteBuffer, channels: Int) {
+    @Synchronized fun process(buffer: ByteBuffer, channels: Int, aec: Boolean, ns: Boolean, music: Boolean) {
         if (handle == 0L) {
             for (i in 0 until 480 * channels) buffer.putShort(i * 2, 0)
             return
@@ -117,7 +117,7 @@ internal class StereoEcho private constructor(val echoEnabled: Boolean, private 
         for (i in microphone.indices) {
             microphone[i] = buffer.getShort(if (channels == 2) i * 2 else i and -2)
         }
-        runFilter()
+        runFilter(aec, ns, music)
         for (i in 0 until channels * 480) {
             buffer.putShort(i * 2, microphone[if (channels == 2) i else i * 2])
         }

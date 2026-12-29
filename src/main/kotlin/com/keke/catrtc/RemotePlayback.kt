@@ -40,3 +40,41 @@ internal class RemotePlayback {
             muted(uid), volume(uid), tracks.mapNotNull { it.channels }.distinct().singleOrNull())
     }
 }
+
+/**
+ * One per remote publication, owned on main. LiveKit mute events do not mute
+ * WebRTC's actual output. Keep NetEq draining at zero gain during a hard mute.
+ * Each open interval gets a new PCM sink so a late callback from the previous
+ * interval can never supply the next interval's peak or channel count.
+ */
+internal class RemotePublicationAudio(
+    val uid: String,
+    private val firstFrame: () -> Unit,
+    private val setGain: (Double) -> Unit,
+    private val attach: (PcmMeter) -> Unit,
+    private val detach: (PcmMeter) -> Unit
+) {
+    private var meter: PcmMeter? = null
+
+    fun apply(playback: RemotePlayback, publicationMuted: Boolean = meter == null) {
+        if (publicationMuted) {
+            setGain(0.0)
+            close()
+        } else {
+            if (meter == null) {
+                val fresh = PcmMeter(firstFrame)
+                meter = fresh
+                attach(fresh)
+            }
+            setGain(playback.gain(uid))
+        }
+    }
+
+    fun close() {
+        val old = meter ?: return
+        meter = null
+        detach(old)
+    }
+
+    fun take() = meter?.take() ?: PcmMeter.Reading(null, null, 0)
+}

@@ -7,7 +7,7 @@ package com.keke.catrtc
 enum class CatAudioProfile(val wireValue: String) {
     VOICE_CHAT("voice_chat"),       // 48kHz 1ch, 48kbps VOIP, DTX=on
     MUSIC_STEREO("music_stereo"),   // 48kHz 2ch, 128kbps AUDIO, 人声/伴奏双轨分离混音
-    STUDIO_DIRECT("studio_direct")  // 48kHz 2ch, 192kbps AUDIO CBR, USB声卡直通(3A全关)
+    STUDIO_DIRECT("studio_direct")  // 48kHz 2ch, 192kbps AUDIO CBR, 按活动输入及输出决定直通
 }
 
 enum class CatRole(val value: Int) {
@@ -65,6 +65,8 @@ interface ICatRtcEngine {
 
     fun setRoleType(role: CatRole, callback: (Boolean) -> Unit)
     fun setAudioProfile(profile: CatAudioProfile): Boolean
+    fun setSoundCardMode(mode: String): Boolean = false
+    fun setAudio3A(aec: Boolean, ans: Boolean, agc: Boolean): Boolean = false
 
     fun setMuteLocalAudioStream(mute: Boolean)
     fun setMuteLocalMicIgnoreMusic(mute: Boolean): Int

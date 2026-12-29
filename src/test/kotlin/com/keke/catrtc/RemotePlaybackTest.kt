@@ -7,6 +7,62 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 class RemotePlaybackTest {
+    @Test fun publisherMuteStopsOutputAndCannotLeakRetiredPcmIntoFreshMeter() {
+        val controls = RemotePlayback()
+        controls.update("peer", volume = 37)
+        var gain = -1.0
+        val live = mutableListOf<PcmMeter>()
+        val audio = RemotePublicationAudio("peer", {}, { gain = it }, { live.add(it) }, { live.remove(it) })
+        fun sample() = controls.snapshot(mapOf("peer" to listOf(audio.take()))).single()
+        fun frame(m: PcmMeter, amplitude: Short) {
+            val buffer = ByteBuffer.allocate(1920).order(ByteOrder.nativeOrder())
+            repeat(960) { buffer.putShort(amplitude) }
+            buffer.rewind()
+            m.sink.onData(buffer, 16, 48000, 2, 480, 0)
+        }
+        audio.apply(controls, true)
+        assertTrue(live.isEmpty())
+        assertEquals(0.0, gain, 0.0)
+        audio.apply(controls, false)
+        assertEquals(0.37, gain, 0.0)
+        val old = live.single()
+        frame(old, 8000)
+        audio.apply(controls, true)
+        controls.update("peer", volume = 55)
+        audio.apply(controls)
+        assertEquals(0.0, gain, 0.0)
+        assertTrue(live.isEmpty())
+        // A publisher mute must not be reported as a local playback mute.
+        assertEquals(CatRemoteAudioSample("peer", 0, null, false, 55), sample())
+        controls.allMuted = true
+        assertEquals(CatRemoteAudioSample("peer", 0, null, true, 55), sample())
+        audio.apply(controls, false)
+        assertEquals(0.0, gain, 0.0)
+        controls.allMuted = false
+        audio.apply(controls)
+        assertEquals(0.55, gain, 0.0)
+        frame(old, 16000)
+        frame(live.single(), 0)
+        assertEquals(CatRemoteAudioSample("peer", 480, 0, false, 55, 2), sample())
+        // Repeated updates must not reset a continuing music publication.
+        frame(live.single(), 300)
+        audio.apply(controls, false)
+        val music = sample()
+        assertTrue(music.audioLevel!! > 0)
+        assertEquals(480L, music.decodedFrames)
+        audio.close()
+        audio.close()
+        assertTrue(live.isEmpty())
+    }
+
+    @Test fun oneMutedPublicationDoesNotMuteAnotherTrackFromSameSender() {
+        val controls = RemotePlayback()
+        val idle = PcmMeter.Reading(null, null, 0)
+        val active = PcmMeter.Reading(42, 48000, 480, 2)
+        val sample = controls.snapshot(mapOf("a" to listOf(idle, active))).single()
+        assertEquals(CatRemoteAudioSample("a", 480, 42, false, 100, 2), sample)
+    }
+
     @Test fun volumeMuteAllAndInterruptionComposeWithoutResettingPersonalChoice() {
         val controls = RemotePlayback()
         val a = "a"

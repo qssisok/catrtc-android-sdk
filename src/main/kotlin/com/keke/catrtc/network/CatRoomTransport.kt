@@ -86,6 +86,25 @@ internal class CatRoomTransport(
     private val main = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     @Volatile private var current: Session? = null
     private var musicStereoEnabled = true
+    private val audio = context.getSystemService(AudioManager::class.java)
+    private var card = CardRequest()
+
+    fun soundCardMode(mode: String): Boolean {
+        if (mode != "auto" && mode != "direct" && mode != "processed") return false
+        main.launch {
+            card = card.copy(mode = mode)
+            current?.applyCard()
+        }
+        return true
+    }
+
+    fun audio3A(preferences: Software3A): Boolean {
+        main.launch {
+            card = card.copy(preferences = preferences)
+            current?.applyCard()
+        }
+        return true
+    }
 
     @Synchronized fun setMusicStereoEnabled(enabled: Boolean): Boolean {
         if (current != null) return false
@@ -93,7 +112,6 @@ internal class CatRoomTransport(
         return true
     }
 
-    private data class BoundAudio(val uid: String, val meter: PcmMeter)
 
     private inner class Session(var config: CatRtcSessionConfig, val media: Boolean) {
         val quality = CallQuality()
@@ -110,10 +128,12 @@ internal class CatRoomTransport(
             meters.requested = if (requested) 2 else 1
             stereoInput = requested && cfg.stereoSupported
             val policy = cfg.device3APolicy
-            if (stereoInput && cfg.audioProfile != CatAudioProfile.STUDIO_DIRECT &&
-                (policy.aecMode != "off" || policy.aiNsLevel > 0)) {
+            // Prepare the protective path even on a studio ticket so hot unplug
+            // never needs a new publication or falls back to a raw speaker mic.
+            val strength = policy.aiNsLevel.coerceIn(1, 3)
+            if (stereoInput) {
                 val filter = when (policy.aecMode) {
-                    "auto", "off" -> StereoEcho.create(policy.aecMode == "auto", policy.aiNsLevel)
+                    "auto", "off" -> StereoEcho.create(true, strength)
                     else -> null
                 }
                 if (filter != null) {
@@ -121,11 +141,12 @@ internal class CatRoomTransport(
                     if (filter.echoEnabled) output.onPlayback = filter.local::offer
                 } else stereoInput = false
             }
-            if (!stereoInput && cfg.audioProfile != CatAudioProfile.STUDIO_DIRECT && policy.aiNsLevel > 0) {
+            if (!stereoInput) {
                 // WebRTC retains echo cancellation on mono capture; the complete
                 // mono post-processor has access to both the voice and its gate.
-                meters.speech.monoDenoiser = StereoEcho.create(false, policy.aiNsLevel)
+                meters.speech.monoDenoiser = StereoEcho.create(false, strength)
             }
+            meters.speech.configure(CardRoute().plan(card, cfg), !stereoInput)
             meters.initialFallback = when {
                 !requested || stereoInput -> null
                 !cfg.stereoSupported -> "server"
@@ -146,7 +167,7 @@ internal class CatRoomTransport(
         val peers = mutableSetOf<String>()
         val output = StageOutput(context) { main.launch(Dispatchers.Main) { syncMusic(this@Session) } }
         fun newMeters() = CatMediaStatistics(context, output.mixer.takeIf { media }, continuity.source()) {
-            scope.launch(Dispatchers.Main) { configureSuppression() }
+            scope.launch(Dispatchers.Main) { applyCard() }
         }
         var meters = newMeters()
 
@@ -157,27 +178,39 @@ internal class CatRoomTransport(
         fun openCapture() {
             val source = room ?: return
             check(!voiceMuted && !masterMuted && allowed())
-            check(!media || config.audioProfile == CatAudioProfile.STUDIO_DIRECT ||
-                config.device3APolicy.aecMode == "off" || hasEcho())
+            check(!media || activePlan?.aec == false || hasEcho())
             source.setMicrophoneMute(false)
         }
 
-        // For stereo, native microphone AEC runs before the mixer. WebRTC must
-        // not apply a second AEC or noise gate to the combined music and voice.
-        fun configureSuppression(stopping: Boolean = false): Boolean {
-            val track = mic ?: return false
-            if (!media || config.audioProfile == CatAudioProfile.STUDIO_DIRECT) return true
-            val mixing = !stopping && meters.speech.stereoInput && output.mixer.wantsPublish()
-            val ns = meters.speech.echo == null && !mixing && !meters.speech.monoNsReady &&
-                config.device3APolicy.aiNsLevel > 0
-            val echo = meters.speech.echo == null && config.device3APolicy.aecMode != "off"
-            val next = track.options.copy(noiseSuppression = ns, echoCancellation = echo)
-            if (track.options != next) {
-                track.applyOptions(next).onFailure {
-                    Log.w("CatRTC", "software_suppression_update_failed")
-                }
+        var activePlan: CardPlan? = null
+        fun applyCard() {
+            if (!media || mic == null || recovering) return
+            if (!configureSuppression()) {
+                blockCapture()
+                stop(this, false)
+                listener()?.onConnectionFatalError(CatErrorCode.AUDIO_DEVICE_BUSY, "card_processing_unavailable")
             }
-            return !echo || track.options.echoCancellation
+        }
+
+        // WebRTC processes mono echo before the tap. Stereo echo always runs
+        // before local music is mixed, never on the combined publish track.
+        fun configureSuppression(): Boolean {
+            val track = mic ?: return false
+            if (!media) return true
+            val plan = CardRoute.read(audio).plan(card, config)
+            val speech = meters.speech
+            val echo = speech.echo == null && plan.aec
+            val ns = speech.echo == null && !speech.monoNsReady && plan.ns
+            val next = track.options.copy(noiseSuppression = ns, echoCancellation = echo,
+                highPassFilter = false, autoGainControl = false)
+            if (track.options != next && track.applyOptions(next).isFailure) return false
+            if (track.options != next) return false
+            if (plan.route != activePlan?.route || plan.direct && activePlan?.direct != true) {
+                output.ear(false)
+            }
+            speech.configure(plan, echo)
+            activePlan = plan
+            return true
         }
         var songId = 0L
         var voiceMuted = true
@@ -201,13 +234,13 @@ internal class CatRoomTransport(
         var wantsMic = false
         var mic: LocalAudioTrack? = null
         var reminder: Job? = null
-        val remoteTracks = mutableMapOf<RemoteAudioTrack, BoundAudio>()
+        val remoteTracks = mutableMapOf<RemoteAudioTrack, RemotePublicationAudio>()
         val playback = RemotePlayback()
         var focus: MediaFocus? = null
         var routeQuery: Job? = null
         fun detachMic() {
             startup.stop(resetRetries = false)
-            configureSuppression(stopping = true)
+            activePlan = null
             if (media) mic?.setAudioBufferCallback(null)
             meters.speech.raw.take()
             meters.speech.stop()
@@ -239,41 +272,45 @@ internal class CatRoomTransport(
             val ids = participants.mapNotNullTo(mutableSetOf()) { it.identity?.value }
             fun active() = current === this && room === source
             if (!syncRemoteSet(peers, ids, ::active, ::forgetPeer, ::peer)) return false
-            val tracks = mutableMapOf<RemoteAudioTrack, String>()
+            val tracks = mutableMapOf<RemoteAudioTrack, Pair<String, Boolean>>()
             participants.forEach { participant ->
                 val uid = participant.identity?.value ?: return@forEach
                 for (publication in participant.trackPublications.values) {
                     if (!publication.subscribed) continue
                     val track = publication.track as? RemoteAudioTrack ?: continue
-                    tracks[track] = uid
+                    tracks[track] = uid to publication.muted
                 }
             }
             if (!syncRemoteSet(remoteTracks.keys, tracks.keys, ::active, ::unsubscribe) {
-                    subscribe(it, tracks.getValue(it))
+                    val (uid, muted) = tracks.getValue(it)
+                    subscribe(it, uid, muted)
                 }) return false
-            // Native partial reconnects may reuse a track while resetting its gain.
-            applyPlayback()
+            // A partial reconnect may reuse tracks, reset gain or miss mute events.
+            tracks.forEach { (track, state) -> remoteTracks[track]?.apply(playback, state.second) }
             return true
         }
-        fun subscribe(track: Track, uid: String?) {
-            if (track !is RemoteAudioTrack || uid.isNullOrBlank() || track in remoteTracks) return
-            val binding = BoundAudio(uid, PcmMeter(quality.decoder()))
-            remoteTracks[track] = binding
-            track.setVolume(playback.gain(uid))
-            track.addSink(binding.meter.sink)
+        fun subscribe(track: Track, uid: String?, publicationMuted: Boolean) {
+            if (track !is RemoteAudioTrack || uid.isNullOrBlank()) return
+            val binding = remoteTracks.getOrPut(track) {
+                RemotePublicationAudio(uid, quality.decoder(), track::setVolume,
+                    { track.addSink(it.sink) }, { track.removeSink(it.sink) })
+            }
+            binding.apply(playback, publicationMuted)
+        }
+        fun publicationChanged(publication: TrackPublication) {
+            val track = publication.track as? RemoteAudioTrack ?: return
+            remoteTracks[track]?.apply(playback, publication.muted)
         }
         fun unsubscribe(track: Track) {
-            if (track !is RemoteAudioTrack) return
-            val binding = remoteTracks.remove(track) ?: return
-            track.removeSink(binding.meter.sink)
+            if (track is RemoteAudioTrack) remoteTracks.remove(track)?.close()
         }
         fun applyPlayback(uid: String? = null) {
-            remoteTracks.forEach { (track, binding) ->
-                if (uid == null || uid == binding.uid) track.setVolume(playback.gain(binding.uid))
+            remoteTracks.values.forEach { binding ->
+                if (uid == null || uid == binding.uid) binding.apply(playback)
             }
         }
         fun incoming(): Map<String, List<PcmMeter.Reading>> =
-            remoteTracks.values.groupBy({ it.uid }, { it.meter.take() })
+            remoteTracks.values.groupBy({ it.uid }, { it.take() })
 
         fun schedule() {
             reminder?.cancel()
@@ -301,9 +338,9 @@ internal class CatRoomTransport(
         val direct = cfg.audioProfile == CatAudioProfile.STUDIO_DIRECT
         val voice = cfg.audioProfile == CatAudioProfile.VOICE_CHAT
         val capture = LocalAudioTrackOptions(
-            echoCancellation = !direct && speech.echo == null && cfg.device3APolicy.aecMode != "off",
-            noiseSuppression = !direct && speech.echo == null && cfg.device3APolicy.aiNsLevel > 0,
-            autoGainControl = voice, highPassFilter = voice, typingNoiseDetection = false
+            echoCancellation = if (media) speech.echo == null else !direct && cfg.device3APolicy.aecMode != "off",
+            noiseSuppression = if (media) speech.echo == null else !direct && cfg.device3APolicy.aiNsLevel > 0,
+            autoGainControl = !media && voice, highPassFilter = !media && voice, typingNoiseDetection = false
         )
         val publish = AudioTrackPublishDefaults(
             audioBitrate = cfg.audioProfile.ceilingKbps * 1000,
@@ -464,6 +501,9 @@ internal class CatRoomTransport(
             val rtc = PeerConnection.RTCConfiguration(emptyList()).apply {
                 sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
                 continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
+                // M150 defaults to 200 packets. Bound queued media in voice rooms
+                // while retaining adaptive delay, FEC and accelerated playout.
+                if (s.media) audioJitterBufferMaxPackets = 24
                 audioJitterBufferFastAccelerate = true
             }
             room.connect(endpoint, cfg.token, ConnectOptions(autoSubscribe = true, singlePeerConnection = s.media && cfg.encryptionKey != null, rtcConfig = rtc))
@@ -501,11 +541,22 @@ internal class CatRoomTransport(
     /** One worker heartbeat per call, independent of stats, HTTP and WebRTC executors. */
     private fun monitorAudio(s: Session) {
         s.continuity.start()
+        val devices = object : android.media.AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(addedDevices: Array<android.media.AudioDeviceInfo>) = changed()
+            override fun onAudioDevicesRemoved(removedDevices: Array<android.media.AudioDeviceInfo>) = changed()
+            private fun changed() {
+                if (current === s) s.applyCard()
+            }
+        }
+        runCatching { audio.registerAudioDeviceCallback(devices, android.os.Handler(android.os.Looper.getMainLooper())) }
+        s.job.invokeOnCompletion { runCatching { audio.unregisterAudioDeviceCallback(devices) } }
         s.scope.launch(Dispatchers.Default) {
             while (isActive) {
                 delay(AudioContinuity.PERIOD_MS)
                 withContext(Dispatchers.Main) {
                     val room = s.room
+                    // Handles route changes between devices that were already connected.
+                    if (s.mic != null && !s.voiceMuted) s.applyCard()
                     val side = s.continuity.tick(
                         room != null && expected(s, room, AudioContinuity.Side.CAPTURE),
                         room != null && expected(s, room, AudioContinuity.Side.PLAYOUT)
@@ -665,13 +716,16 @@ internal class CatRoomTransport(
         when (e) {
             is RoomEvent.ParticipantConnected -> s.peer(e.participant.identity?.value)
             is RoomEvent.ParticipantDisconnected -> s.forgetPeer(e.participant.identity?.value)
-            is RoomEvent.TrackSubscribed -> s.subscribe(e.track, e.participant.identity?.value)
+            is RoomEvent.TrackSubscribed -> s.subscribe(e.track, e.participant.identity?.value, e.publication.muted)
             is RoomEvent.TrackUnsubscribed -> s.unsubscribe(e.track)
-            is RoomEvent.TrackMuted -> if (e.participant is RemoteParticipant && e.publication.kind == Track.Kind.AUDIO)
+            is RoomEvent.TrackMuted -> if (e.participant is RemoteParticipant && e.publication.kind == Track.Kind.AUDIO) {
+                s.publicationChanged(e.publication)
                 e.participant.identity?.value?.let { listener()?.onRemoteAudioMuted(it, true) }
+            }
             is RoomEvent.TrackUnmuted -> if (e.participant === room.localParticipant) {
                 reconcileMic(s)
             } else if (e.participant is RemoteParticipant && e.publication.kind == Track.Kind.AUDIO) {
+                s.publicationChanged(e.publication)
                 e.participant.identity?.value?.let { listener()?.onRemoteAudioMuted(it, false) }
             }
             is RoomEvent.TrackPublished -> if (e.participant === room.localParticipant) reconcileMic(s)
@@ -770,7 +824,7 @@ internal class CatRoomTransport(
     private fun musicSession(): Session? = current?.takeIf { it.ready && it.media }
 
     private fun syncMusic(s: Session) {
-        s.configureSuppression()
+        s.applyCard()
         if (!s.voiceMuted || s.masterMuted || current !== s || s.role != CatRole.BROADCASTER) return
         if (s.output.mixer.wantsPublish() && s.allowed()) {
             if (!s.wantsMic) publish(s)
@@ -848,12 +902,20 @@ internal class CatRoomTransport(
             musicSession()?.output?.let { it.mixer.seek(ms); it.flush() }
         }
     }
+    fun playEffect(key: String, filePath: String, loops: Int, volume: Int): Boolean {
+        val session = musicSession()?.takeUnless { it.playback.interrupted } ?: return false
+        return session.output.playEffect(key, filePath, loops, volume)
+    }
+    fun stopEffect(key: String) { musicSession()?.output?.stopEffect(key) }
+    fun effectVolume(key: String, volume: Int) { musicSession()?.output?.effects?.volume(key, volume) }
+
     fun voiceEffect(value: CatVoiceEffect) { musicSession()?.output?.mixer?.effect(value) }
     fun reverb(value: CatReverb) { musicSession()?.output?.mixer?.reverb(value) }
     fun earVolume(volume: Int) { musicSession()?.output?.mixer?.monitorVolume(volume) }
     fun ear(value: Boolean): Boolean {
         val s = musicSession() ?: return false
         if (value && (!s.sending() || s.voiceMuted || !s.allowed() || s.playback.interrupted)) return false
+        if (value && s.activePlan?.direct == true) return false
         return s.output.ear(value)
     }
 
@@ -964,7 +1026,7 @@ internal class CatRoomTransport(
                             }
                             AudioSenderBudget.apply(mic, s.config.audioProfile.ceilingKbps)
                             if (s.media) mic.setAudioBufferCallback(s.meters.speech.capture)
-                            if (s.media && mic.options.echoCancellation) mic.addSink(s.meters.speech.input)
+                            if (s.media && s.meters.speech.echo == null) mic.addSink(s.meters.speech.input)
                             mic.addSink(s.meters.mic.sink)
                         }
                         if (s.media) {
@@ -1013,6 +1075,7 @@ internal class CatRoomTransport(
         }
         s.playback.interrupted = lost
         s.output.mixer.interrupt(lost)
+        if (lost) { s.output.effects.clear(); s.output.flush() }
         s.applyPlayback()
         if (lost && s.ready) {
             val resume = change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT && s.wantsMic
@@ -1059,7 +1122,7 @@ internal class CatRoomTransport(
             }
             val ticket = s.intent
             val snap = s.meters.sample(room, s.role, s.sending(), listening, s.media, s::incoming, s.playback,
-                s.sending() && !s.voiceMuted, s.mic?.options?.echoCancellation, s.mic)
+                s.sending() && !s.voiceMuted, s.mic)
             if (current !== s || s.room !== room || ticket != s.intent) continue
             if (s.media) snap.continuity = s.continuity.take()
             val pending = gateway != null && s.startup.shouldCheck(s.meters.currentSender, snap) &&
@@ -1070,7 +1133,6 @@ internal class CatRoomTransport(
                 val budget = s.meters.budget
                 if (mic != null && budget != null && s.sending() && s.allowed()) {
                     snap.txTargetKbps = AudioSenderBudget.apply(mic, budget.kbps)
-                    if (snap.nsEnabled == null && (s.voiceMuted || snap.captureLevel != null)) snap.nsEnabled = !s.voiceMuted && mic.options.noiseSuppression
                 }
                 val now = SystemClock.elapsedRealtime()
                 val action = if (mic != null && expectsSender(s, room, mic)) {

@@ -55,6 +55,18 @@ data class CatMediaSample(
     /** Pre-processing level for comparison with the actual uplink. Local diagnostics only. */
     var captureLevel: Int? = null
         internal set
+    var soundCardMode: String? = null
+        internal set
+    var soundCardDirect: Boolean? = null
+        internal set
+    var externalInput: Boolean? = null
+        internal set
+    var agcEnabled: Boolean? = null
+        internal set
+    var musicDetected: Boolean? = null
+        internal set
+    var feedbackSuppressed: Boolean? = null
+        internal set
     var aecEnabled: Boolean? = null
         internal set
     /** Number of 10 ms blocks protected in the last measurement interval. */
@@ -143,6 +155,12 @@ data class CatMediaSample(
         if (remoteAudio.isNotEmpty()) put("remote_audio", JSONArray().apply {
             remoteAudio.take(64).forEach { put(it.toJson()) }
         })
+        put("sound_card_mode", soundCardMode)
+        put("sound_card_direct", soundCardDirect)
+        put("external_input", externalInput)
+        put("agc_enabled", agcEnabled)
+        put("music_detected", musicDetected)
+        put("feedback_suppressed", feedbackSuppressed)
         put("aec_enabled", aecEnabled)
         put("tx_target_kbps", txTargetKbps)
         put("network_state", networkState)
@@ -294,7 +312,6 @@ internal class CatMediaStatistics(
     private val concealment = ConcealmentWindow()
     private val emitted = ConcealmentWindow()
     private val receive = ReceiveWindow()
-    private var lastRoute: Pair<Int?, Int?>? = null
     private val tx = RtpWindow()
     private val rx = RtpWindow()
     private val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -339,7 +356,8 @@ internal class CatMediaStatistics(
         AudioDeviceInfo.TYPE_BUILTIN_MIC -> "built_in_mic"
         AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "bluetooth_a2dp"
         AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "bluetooth_sco"
-        AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_HEADSET -> "usb_soundcard"
+        AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_ACCESSORY -> "usb_soundcard"
+        AudioDeviceInfo.TYPE_LINE_ANALOG, AudioDeviceInfo.TYPE_LINE_DIGITAL -> "line_in_out"
         AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_WIRED_HEADSET -> "headphones"
         else -> null
     }
@@ -358,7 +376,7 @@ internal class CatMediaStatistics(
         room: Room, role: CatRole, sending: Boolean, receiving: Boolean, media: Boolean,
         incoming: () -> Map<String, List<PcmMeter.Reading>> = { emptyMap() },
         playback: RemotePlayback = RemotePlayback(),
-        voiceSending: Boolean = sending, currentAec: Boolean? = null,
+        voiceSending: Boolean = sending,
         microphone: LocalAudioTrack? = null
     ) = coroutineScope {
         val publication = budget
@@ -426,9 +444,6 @@ internal class CatMediaStatistics(
         val filter = speech.echo
         val activity = filter?.takeActivity()
         val mono = speech.monoDenoiser?.takeActivity()
-        val routeIdentity = recorder?.id to device?.id
-        if (sending && lastRoute != null && lastRoute != routeIdentity) speech.resetPath()
-        lastRoute = routeIdentity.takeIf { sending }
         CatMediaSample(role, !voiceSending, (if (media) sent.level else cap.level).takeIf { voiceSending }, txRate, rxRate, report?.lossPct?.takeIf { fresh },
             loss, rtt, jitter, mode, route(input), route(device?.type), cap.rate ?: decoded.rate,
             connection(), decoded.frames, decoded.level).also {
@@ -449,13 +464,10 @@ internal class CatMediaStatistics(
             playedChannels = null
             it.channelFallback = channelFallback(requested, initialFallback, it.music?.txChannels, cap.channels)
             val processedFrames = activity?.frames ?: 0
-            if (filter?.echoEnabled == true) it.echoProcessedFrames = processedFrames
-            if (sending && media && (!voiceSending || cap.frames > 0 || processedFrames > 0)) {
-                it.aecEnabled = if (filter == null) currentAec ?: sent.echo else it.echoProcessedFrames > 0
-                if (filter != null) it.nsEnabled = voiceSending && filter.nsEnabled && processedFrames > 0
-                val neuralFrames = (activity?.neuralFrames ?: 0) + (mono?.neuralFrames ?: 0)
-                it.neuralNsEnabled = voiceSending && neuralFrames > 0
-                if (voiceSending && (mono?.frames ?: 0L) > 0) it.nsEnabled = true
+            if (media) speech.cardActivity(it, voiceSending)
+            if (it.aecEnabled == true && filter != null) it.echoProcessedFrames = processedFrames
+            if (voiceSending && it.soundCardDirect != null) {
+                it.neuralNsEnabled = (activity?.neuralFrames ?: 0) + (mono?.neuralFrames ?: 0) > 0
             }
             if (voiceSending) {
                 it.captureLevel = cap.level

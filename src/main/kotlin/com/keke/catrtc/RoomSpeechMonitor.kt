@@ -65,7 +65,112 @@ internal class RoomSpeechMonitor(
         aec = useAec
     }
 
+    private val guardLeft = CatCaptureGuard()
+    private val guardRight = CatCaptureGuard()
+    private val left = FloatArray(N)
+    private val right = FloatArray(N)
+    private val agc = MicGain()
+    private var plan: CardPlan? = null
+    private var observed = false
+    private var tonal = false
+    private var feedback = false
+    private var musicNow = false
+
+    @Synchronized fun configure(next: CardPlan, webRtcAec: Boolean) {
+        if (plan == next && aec == webRtcAec) return
+        resetPath()
+        plan = next
+        aec = webRtcAec
+        mixer?.setDirect(next.direct)
+    }
+
+    @Synchronized fun cardActivity(sample: CatMediaSample, sendingVoice: Boolean) {
+        val p = plan ?: return
+        sample.soundCardMode = p.mode
+        if (sendingVoice && observed) {
+            sample.externalInput = p.route.external
+            sample.soundCardDirect = p.direct
+            sample.agcEnabled = p.agc
+            sample.musicDetected = tonal.takeUnless { p.direct }
+            sample.feedbackSuppressed = feedback.takeUnless { p.direct }
+            sample.aecEnabled = p.aec
+            sample.nsEnabled = p.ns
+        }
+        observed = false
+        tonal = false
+        feedback = false
+    }
+
+    private fun detect(p: CardPlan, stereo: Boolean) {
+        guardLeft.process(left, p.speaker)
+        if (stereo) guardRight.process(right, p.speaker)
+        musicNow = guardLeft.musicDetected || (stereo && guardRight.musicDetected)
+        tonal = tonal || musicNow
+        feedback = feedback || guardLeft.feedbackSuppressed || (stereo && guardRight.feedbackSuppressed)
+    }
+
+    @Synchronized private fun postMono(buffer: ByteBuffer) {
+        // A stereo ADM with a mono WebRTC tap already passed through our PCM16 filter.
+        if (!enabled || echo != null) return
+        val p = plan ?: return
+        observed = true
+        if (p.direct) return
+        val pos = buffer.position()
+        for (i in left.indices) left[i] = buffer.getFloat(pos + i * 4)
+        detect(p, false)
+        if (guardLeft.feedbackSuppressed) for (i in left.indices) buffer.putFloat(pos + i * 4, left[i])
+        if (p.ns) monoDenoiser?.processMono(buffer, musicNow)
+        if (p.agc) {
+            for (i in left.indices) left[i] = buffer.getFloat(pos + i * 4)
+            agc.apply(left, null, musicNow)
+            for (i in left.indices) buffer.putFloat(pos + i * 4, left[i])
+        }
+    }
+
+    @Synchronized private fun processPcm(buffer: ByteBuffer, channels: Int, filter: StereoEcho?) {
+        if (!enabled) {
+            for (i in 0 until N * channels) buffer.putShort(i * 2, 0)
+            return
+        }
+        val p = plan ?: return
+        observed = true
+        if (p.direct) return
+        val stereo = channels == 2
+        val stride = channels * 2
+        for (i in left.indices) {
+            left[i] = buffer.getShort(i * stride).toFloat()
+            if (stereo) right[i] = buffer.getShort(i * stride + 2).toFloat()
+        }
+        detect(p, stereo)
+        if (guardLeft.feedbackSuppressed || (stereo && guardRight.feedbackSuppressed)) {
+            for (i in left.indices) {
+                buffer.putShort(i * stride, left[i].toInt().toShort())
+                if (stereo) buffer.putShort(i * stride + 2, right[i].toInt().toShort())
+            }
+        }
+        if (p.aec || p.ns) filter?.process(buffer, channels, p.aec, p.ns, musicNow)
+        if (p.agc) {
+            for (i in left.indices) {
+                left[i] = buffer.getShort(i * stride).toFloat()
+                if (stereo) right[i] = buffer.getShort(i * stride + 2).toFloat()
+            }
+            agc.apply(left, if (stereo) right else null, musicNow)
+            for (i in left.indices) {
+                buffer.putShort(i * stride, left[i].roundToInt().toShort())
+                if (stereo) buffer.putShort(i * stride + 2, right[i].roundToInt().toShort())
+            }
+        }
+    }
+
     @Synchronized fun resetPath() {
+        observed = false
+        tonal = false
+        feedback = false
+        guardLeft.reset()
+        guardRight.reset()
+        agc.reset()
+        left.fill(0f)
+        right.fill(0f)
         echo?.resetPath()
         monoDenoiser?.resetPath()
         fresh = false
@@ -151,7 +256,7 @@ internal class RoomSpeechMonitor(
                 else {
                     processed(buffer, numFrames)
                     if (!buffer.isReadOnly) {
-                        if (enabled && numFrames == N) monoDenoiser?.processMono(buffer)
+                        if (numFrames == N) postMono(buffer)
                         mixer?.post(buffer, numFrames, planes)
                     }
                 }
@@ -188,8 +293,7 @@ internal class RoomSpeechMonitor(
                 // AudioRecord's SamplesReadyCallback follows this callback and
                 // already includes music. Meter both original channels here.
                 raw.sink.onData(buffer, 16, sampleRate, channelCount, N, captureTimeNs)
-                if (!enabled) for (i in 0 until bytesRead) buffer.put(i, 0)
-                filter?.process(buffer, channelCount)
+                processPcm(buffer, channelCount, filter)
                 if (!stereoInput || channelCount != 2) return captureTimeNs
                 for (i in 0 until N) {
                     planes.putFloat(i * 4, buffer.getShort(i * 4).toFloat())
