@@ -501,9 +501,8 @@ internal class CatRoomTransport(
             val rtc = PeerConnection.RTCConfiguration(emptyList()).apply {
                 sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
                 continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
-                // M150 defaults to 200 packets. Bound queued media in voice rooms
-                // while retaining adaptive delay, FEC and accelerated playout.
-                if (s.media) audioJitterBufferMaxPackets = 24
+                // Keep NetEq's packet capacity for late bursts. Publication mute
+                // is enforced on the remote track independently of this buffer.
                 audioJitterBufferFastAccelerate = true
             }
             room.connect(endpoint, cfg.token, ConnectOptions(autoSubscribe = true, singlePeerConnection = s.media && cfg.encryptionKey != null, rtcConfig = rtc))
