@@ -11,10 +11,12 @@ internal data class CallProgress(
     val joinMs: Long?,
     val firstAudioMs: Long?,
     val reconnectCount: Long,
-    val carrier: String? = null
+    val carrier: String? = null,
+    val participantSid: String? = null
 ) {
     fun write(body: JSONObject) {
         body.put("call_id", callId)
+        body.put("participant_sid", participantSid)
         body.put("sample_seq", sequence)
         body.put("join_ms", joinMs)
         body.put("first_audio_ms", firstAudioMs)
@@ -61,5 +63,7 @@ internal class CallQuality(private val now: () -> Long = SystemClock::elapsedRea
         reconnecting = false
     }
 
-    @Synchronized fun next(carrier: String? = null) = CallProgress(id, ++seq, join, first, reconnects, carrier)
+    // Freeze the connection with the sample. A queued retry can outlive the Room.
+    @Synchronized fun next(carrier: String? = null, participantSid: String? = null) =
+        CallProgress(id, ++seq, join, first, reconnects, carrier, participantSid?.takeIf { it.isNotBlank() })
 }

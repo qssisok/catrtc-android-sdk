@@ -475,7 +475,8 @@ internal class CatRoomTransport(
                         if (current === session) queryRoute(session)
                     }
                 }
-                enqueue(session, "join", session.meters.sample(room, session.role, false, false, media))
+                enqueue(session, "join", room.localParticipant.sid.value,
+                    session.meters.sample(room, session.role, false, false, media))
                 listener()?.onJoinedRoom(cfg.roomId, cfg.uid, elapsed.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
                 if (current !== session) {
                     callback(CatErrorCode.ENGINE_UNINITIALIZED)
@@ -1120,9 +1121,11 @@ internal class CatRoomTransport(
                 p.trackPublications.values.any { it.track is RemoteAudioTrack && it.subscribed && !it.muted }
             }
             val ticket = s.intent
+            val participantSid = room.localParticipant.sid.value
             val snap = s.meters.sample(room, s.role, s.sending(), listening, s.media, s::incoming, s.playback,
                 s.sending() && !s.voiceMuted, s.mic)
-            if (current !== s || s.room !== room || ticket != s.intent) continue
+            if (current !== s || s.room !== room || ticket != s.intent ||
+                room.localParticipant.sid.value != participantSid) continue
             if (s.media) snap.continuity = s.continuity.take()
             val pending = gateway != null && s.startup.shouldCheck(s.meters.currentSender, snap) &&
                 waitingForAnswer(room)
@@ -1144,7 +1147,7 @@ internal class CatRoomTransport(
                 } else null
                 // Queue the observed timeout once, even behind an in-flight upload.
                 // Both the wait value and the retry use this exact sample timestamp.
-                enqueue(s, "stats", snap)
+                enqueue(s, "stats", participantSid, snap)
                 onSample(snap)
                 for (remote in snap.remoteAudio) {
                     if (current !== s || s.room !== room) break
@@ -1163,8 +1166,8 @@ internal class CatRoomTransport(
         }
     }
 
-    private fun enqueue(s: Session, event: String, sample: CatMediaSample?) {
-        val progress = s.quality.next(gateway?.telemetryCarrier)
+    private fun enqueue(s: Session, event: String, participantSid: String?, sample: CatMediaSample?) {
+        val progress = s.quality.next(gateway?.telemetryCarrier, participantSid)
         sample?.callProgress = progress
         val client = gateway ?: return
         val cfg = s.config
@@ -1180,6 +1183,7 @@ internal class CatRoomTransport(
 
     private fun close(s: Session) {
         if (current !== s) return
+        val participantSid = s.room?.localParticipant?.sid?.value
         current = null
         s.job.cancel()
         s.output.close()
@@ -1189,7 +1193,7 @@ internal class CatRoomTransport(
         s.room?.release()
         s.releaseEcho()
         s.room = null
-        if (s.ready) enqueue(s, "leave", null)
+        if (s.ready) enqueue(s, "leave", participantSid, null)
         s.ready = false
     }
 

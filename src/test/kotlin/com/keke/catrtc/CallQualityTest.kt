@@ -58,6 +58,29 @@ class CallQualityTest {
         assertEquals(1L, result.reconnectCount)
     }
 
+    @Test fun delayedReportsKeepTheOriginalConnectionAcrossRoomReplacement() {
+        val q = CallQuality { 35L }
+        q.joined()
+        fun observed(sid: String) = sample().apply { callProgress = q.next(participantSid = sid) }
+        val join = observed("PA_first")
+        val before = observed("PA_first")
+        q.reconnecting(replacing = true)
+        q.recovered()
+        val after = observed("PA_next")
+        val leave = q.next(participantSid = "PA_next")
+        // Delayed serialization is the same path as a queued retry. Leave has no media sample.
+        val rows = listOf(join.toJson(), before.toJson(), after.toJson(),
+            org.json.JSONObject().also { leave.write(it) })
+        assertEquals("PA_first", before.participantSid)
+        assertEquals(listOf("PA_first", "PA_first", "PA_next", "PA_next"),
+            rows.map { it.getString("participant_sid") })
+        assertEquals(listOf(q.id), rows.map { it.getString("call_id") }.distinct())
+        assertEquals(listOf(1, 2, 3, 4), rows.map { it.getInt("sample_seq") })
+        assertFalse(observed("").toJson().has("participant_sid"))
+        assertFalse(observed(" ").toJson().has("participant_sid"))
+        assertFalse(org.json.JSONObject().also { q.next().write(it) }.has("participant_sid"))
+    }
+
     @Test fun jsonOmitsUnknownValuesAndSupportsMeasuredZero() {
         val m = sample()
         val unknown = m.toJson()

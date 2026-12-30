@@ -43,6 +43,7 @@ data class CatMediaSample(
     val playoutRestarts: Long? get() = continuity?.playoutRestarts
     val audioHealth: String? get() = continuity?.health
     val carrier: String? get() = callProgress?.carrier
+    val participantSid: String? get() = callProgress?.participantSid
     val callId: String? get() = callProgress?.callId
     val sampleSeq: Long? get() = callProgress?.sequence
     val joinMs: Long? get() = callProgress?.joinMs

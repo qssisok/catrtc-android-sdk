@@ -1,6 +1,6 @@
 # CatRTC Android SDK
 
-**1.9.0 · Android 8.0+ · arm64-v8a / armeabi-v7a · JDK 17**
+**1.9.1 · Android 8.0+ · arm64-v8a / armeabi-v7a · JDK 17**
 
 用同一 AppID 下两个不同的 UID 加入同一语聊房，即可在 Android、iOS 和 Windows 之间收发语音。上麦后由用户控制麦克风，下麦后继续收听。网关与 SFU 由接入方部署。
 
@@ -33,11 +33,11 @@ android {
 }
 
 dependencies {
-    implementation("com.keke.catrtc:catrtc-android-sdk:1.9.0")
+    implementation("com.keke.catrtc:catrtc-android-sdk:1.9.1")
 }
 ~~~
 
-需要本地源时，从 [Android 发行页](https://github.com/qssisok/catrtc-android-sdk/releases/tag/v1.9.0) 下载 `catrtc-maven.zip`，按 SHA256SUMS 校验并解压至项目根目录的 catrtc-maven 文件夹。将第一个仓库的 URL 表达式替换为 `uri(rootDir.resolve("catrtc-maven"))`。第三方依赖仍从 Google Maven、Maven Central 和上述 JitPack 源获取。
+需要本地源时，从 [Android 发行页](https://github.com/qssisok/catrtc-android-sdk/releases/tag/v1.9.1) 下载 `catrtc-maven.zip`，按 SHA256SUMS 校验并解压至项目根目录的 catrtc-maven 文件夹。将第一个仓库的 URL 表达式替换为 `uri(rootDir.resolve("catrtc-maven"))`。第三方依赖仍从 Google Maven、Maven Central 和上述 JitPack 源获取。
 
 ## 语聊房接入
 
@@ -139,6 +139,12 @@ class RoomAudio(
 }
 ~~~
 
+## 1.9.1 · 连接结束核对
+
+在网关启用 LiveKit 签名回调后，SDK 会自动上报当前媒体连接的标识，无需更改房间和麦位接口。升级到 1.9.1 网关后，在水晶球「通话调查」中按房间和 UID 选择会话，核对「服务端确认的媒体连接结束」与客户端离房上报。
+
+同一通话在重连后可能出现多条媒体连接。较早连接的结束不代表用户已离房。强制退出应用时，可能只有服务端记录。缺少连接标识或未收到签名回调时，不推断离房时刻。媒体连接标识仅用于核对，不授予麦位权限，也不计费。
+
 ## 1.9.0 · 主播声卡
 
 从业务认可的上麦流程接入。申请媒体票时可在 `gateway.fetchTokenSession(uid, roomId, preferSoundCard = true)` 中请求声卡档。最终编码档位以网关返回为准。设备热插拔和下列接口都不会授予麦权，也不会改变用户的闭麦选择。
@@ -203,6 +209,7 @@ class RoomAudio(
 | --- | --- | --- |
 | `carrier` | `carrier` | 只有宿主获用户授权后设置 `gateway.telemetryCarrier = brand` 才会随事件上报。品牌名称最多 48 个 UTF-8 字节。赋值 `null` 后停止上报，SDK 不读取 SIM 信息或推断运营商。 |
 | `callId` | `call_id` | 一次显式入房对应一个随机 UUID。自动恢复沿用，同一用户退出后再入房会更换。 |
+| `participantSid` | `participant_sid` | 该采样所属的 LiveKit 本地参与者 SID。未知时省略。排队重试保留原值。 |
 | `sampleSeq` | `sample_seq` | 入房事件占用序号 1，周期采样和离房事件继续递增。上报未送达会出现缺号，不能直接当成音频丢包。 |
 | `joinMs` | `join_ms` | 从 SDK 发起连接到确认首次进入媒体房的单调时钟耗时，单位为毫秒。 |
 | `firstAudioMs` | `first_audio_ms` | 从同一起点到首次远端 PCM 解码回调的耗时，包含等待他人发布的时间。静音帧也计入，未收到帧则缺省。 |
