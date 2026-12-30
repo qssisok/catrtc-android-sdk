@@ -41,6 +41,9 @@ jobs:
             gradle --max-workers 2 "${tasks[@]}"
           fi
           aar=$(find build/distribution -name '*.aar' -print -quit)
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            test "$(basename "$aar")" = "catrtc-android-sdk-${GITHUB_REF_NAME#v}.aar"
+          fi
           unzip -p "$aar" assets/catrtc-speexdsp-LICENSE.txt | cmp - src/main/cpp/speexdsp/COPYING
           unzip -p "$aar" assets/catrtc-rnnoise-LICENSE.txt | cmp - src/main/cpp/rnnoise/COPYING
           for abi in arm64-v8a armeabi-v7a; do
@@ -161,7 +164,7 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           root="com/keke/catrtc/catrtc-android-sdk/$version"
           test -s "repository/$root/catrtc-android-sdk-$version.aar"
-          # Promote the archive used by the device tests. Only previews may use a fresh CI build.
+          # Promote the checksum-pinned archive. Only previews may use a fresh CI build.
           release_args=()
           if [[ "$version" == *-* ]]; then
             release_args+=(--prerelease)

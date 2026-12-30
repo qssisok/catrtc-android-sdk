@@ -1,6 +1,6 @@
 # CatRTC Android SDK
 
-**1.9.2 · Android 8.0+ · arm64-v8a / armeabi-v7a · JDK 17**
+**1.9.3 · Android 8.0+ · arm64-v8a / armeabi-v7a · JDK 17**
 
 用同一 AppID 下两个不同的 UID 加入同一语聊房，即可在 Android、iOS 和 Windows 之间收发语音。上麦后由用户控制麦克风，下麦后继续收听。网关与 SFU 由接入方部署。
 
@@ -33,11 +33,11 @@ android {
 }
 
 dependencies {
-    implementation("com.keke.catrtc:catrtc-android-sdk:1.9.2")
+    implementation("com.keke.catrtc:catrtc-android-sdk:1.9.3")
 }
 ~~~
 
-需要本地源时，从 [Android 发行页](https://github.com/qssisok/catrtc-android-sdk/releases/tag/v1.9.2) 下载 `catrtc-maven.zip`，按 SHA256SUMS 校验并解压至项目根目录的 catrtc-maven 文件夹。将第一个仓库的 URL 表达式替换为 `uri(rootDir.resolve("catrtc-maven"))`。第三方依赖仍从 Google Maven、Maven Central 和上述 JitPack 源获取。
+需要本地源时，从 [Android 发行页](https://github.com/qssisok/catrtc-android-sdk/releases/tag/v1.9.3) 下载 `catrtc-maven.zip`，按 SHA256SUMS 校验并解压至项目根目录的 catrtc-maven 文件夹。将第一个仓库的 URL 表达式替换为 `uri(rootDir.resolve("catrtc-maven"))`。第三方依赖仍从 Google Maven、Maven Central 和上述 JitPack 源获取。
 
 ## 语聊房接入
 
@@ -138,6 +138,12 @@ class RoomAudio(
     fun leave(done: () -> Unit) = rtc.leaveChannel(done)
 }
 ~~~
+
+## 1.9.3 · 升级与整房切换
+
+更新依赖并重新编译宿主应用。进房后在水晶球核对 SDK 版本为 1.9.3。常规通话兼容 1.9.1 网关，音频处理和公开接口沿用 1.9.2。
+
+上述 AppID 接入仅使用 CatRTC。非租户房间如需在声网和 CatRTC 之间整房切换，需先升级至 1.9.3 网关，再由业务宿主集成两个引擎、分别取票并复核房间路由版本。离开旧引擎后按当前麦位及静音意图加入目标引擎，收到入会确认后再上报结果。入会成功后仍需核对双向收发。SDK 不包含声网，也不会自动切换引擎。
 
 ## 1.9.2 · 双声道回声保护
 
