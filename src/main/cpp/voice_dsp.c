@@ -48,20 +48,37 @@ static int find_path(const struct RoomPath *p) {
     return best;
 }
 
+// Estimate delay from the stereo mid, unless opposed inputs cancel it.
+// Use a single projection per 10 ms block, independently on each bus.
+// The side signal has the same scale for L=-R as the mid has for L=R.
+// Only the coarse matcher sees this projection. Speex still gets both
+// original channels, including their relative phase and amplitude.
+static void project_block(float *out, const int16_t *pcm) {
+    float side[HOP], mid_power = 0, side_power = 0;
+    for (int i = 0; i < HOP; ++i) {
+        int left = 0, right = 0;
+        for (int k = 0; k < DECIM; ++k) {
+            left += *pcm++;
+            right += *pcm++;
+        }
+        out[i] = (left + right) / (2.f * DECIM);
+        side[i] = (left - right) / (2.f * DECIM);
+        mid_power += out[i] * out[i];
+        side_power += side[i] * side[i];
+    }
+    // At equal energy this requires an L/R correlation below -0.8.
+    // Uncorrelated, single-sided and coherent inputs keep the old mid.
+    if (side_power > 9.f * mid_power) memcpy(out, side, sizeof(side));
+}
+
 static const int16_t *path_reference(struct RoomPath *p, SpeexEchoState *aec,
                                      const int16_t *mic, const int16_t *render) {
     memcpy(p->references[p->cursor], render, CAT_VOICE_SAMPLES*sizeof(*render));
     memmove(p->near, p->near + HOP, HOP * sizeof(*p->near));
-    for (int i=0;i<HOP;++i) {
-        int near = 0, far = 0;
-        for (int k=0;k<2*DECIM;++k) {
-            near += mic[2*DECIM*i+k];
-            far += render[2*DECIM*i+k];
-        }
-        int j = p->cursor*HOP+i;
-        p->near[HOP+i] = near / (2.f * DECIM);
-        p->far[j] = p->far[j+ROOM_HISTORY] = far / (2.f * DECIM);
-    }
+    project_block(p->near + HOP, mic);
+    float *far = p->far + p->cursor * HOP;
+    project_block(far, render);
+    memcpy(far + ROOM_HISTORY, far, HOP * sizeof(*far));
     if (++p->cadence == 6) {
         p->cadence = 0;
         const int lag = find_path(p);

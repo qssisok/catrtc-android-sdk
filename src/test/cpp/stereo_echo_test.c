@@ -188,6 +188,47 @@ static int test_bypass(void) {
     return failed;
 }
 
+// A 330 ms reflection is outside the adaptive filter until its coarse
+// reference is aligned. Channel polarity can differ independently at the
+// DAC and at the two microphone inputs. Never change the raw stereo PCM.
+static int test_opposed_path(int invert_render, int invert_mic) {
+    CatVoiceDsp *dsp = cat_voice_create(1, 0);
+    if (!dsp) return 1;
+    short history[33][N] = {{0}}, render[N][2], mic[N][2];
+    double input[2]={0}, residual[2]={0}, near[2]={0}, output[2]={0}, dot[2]={0};
+    for (int block=0; block<1000; ++block) {
+        double voice[N][2];
+        for (int i=0; i<N; ++i) {
+            short echo = history[block%33][i]/3;
+            render[i][0] = history[block%33][i] = (short)(8500*noise());
+            render[i][1] = invert_render ? -render[i][0] : render[i][0];
+            for (int c=0; c<2; ++c) {
+                double t = 6.283185307179586*(block*N+i)/RATE;
+                voice[i][c] = block<700 ? 0 : 2300*sin((240+c*35)*t+11*sin(3*t)) + 1750*sin((800+60*c)*t);
+                mic[i][c] = (short)((invert_mic && c ? -echo : echo) + voice[i][c]);
+                if (block>=500 && block<700) input[c] += (double)echo*echo;
+            }
+        }
+        cat_voice_process(dsp, &mic[0][0], &render[0][0]);
+        for (int i=0; i<N; ++i) for (int c=0; c<2; ++c) {
+            double x=mic[i][c], v=voice[i][c];
+            if (block>=500 && block<700) residual[c]+=x*x;
+            if (block>=710) { near[c]+=v*v; output[c]+=x*x; dot[c]+=v*x; }
+        }
+    }
+    unsigned changes=cat_voice_path_changes(dsp);
+    cat_voice_destroy(dsp);
+    int failed=changes!=1;
+    for (int c=0; c<2; ++c) {
+        double erle=10*log10(input[c]/fmax(1.,residual[c]));
+        double corr=dot[c]/sqrt(near[c]*output[c]), gain=20*log10(dot[c]/near[c]);
+        printf("Opposed render %d mic %d ch %d ERLE %.2f dB, near gain %.2f dB, corr %.4f, changes %u\n",
+               invert_render, invert_mic, c, erle, gain, corr, changes);
+        if (!(erle>15 && corr>.90 && fabs(gain)<3)) ++failed;
+    }
+    return failed;
+}
+
 int main(void) {
     int failed=test_echo(0);
     failed+=test_echo(1);
@@ -196,5 +237,8 @@ int main(void) {
     failed+=test_bypass();
     failed+=test_path_change(0);
     failed+=test_path_change(2);
+    failed+=test_opposed_path(1,0);
+    failed+=test_opposed_path(0,1);
+    failed+=test_opposed_path(1,1);
     return failed;
 }
