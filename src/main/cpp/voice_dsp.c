@@ -107,6 +107,12 @@ static const int16_t *path_reference(struct RoomPath *p, SpeexEchoState *aec,
     return p->references[read];
 }
 
+struct DuplexGuard {
+    int render_blocks, eligible;
+    float mix, scale;
+    float history[CAT_VOICE_FRAMES];
+};
+
 struct CatVoiceDsp {
     struct RoomPath *path;
     SpeexEchoState *echo;
@@ -119,6 +125,7 @@ struct CatVoiceDsp {
     int16_t previous[CAT_VOICE_SAMPLES];
     float noise_power, speech_mix;
     float harmonic_history[CAT_VOICE_FRAMES];
+    struct DuplexGuard duplex;
 };
 
 // In RNNoise 0.1 shared FFT and DCT tables initialize lazily. Warm them
@@ -208,16 +215,60 @@ static float harmonic_confidence(float *x, const int16_t *pcm, int audible) {
     return fminf(1.f, fmaxf(0.f, (best-.40f)*5.f));
 }
 
+// The raw microphone contributes only to these scalars, never to the mix.
+// Require active playout and a well-cancelled, weakly correlated residual.
+// At simultaneous onset a quiet local syllable can precede the first echo.
+static int duplex_candidate(struct DuplexGuard *guard, const int16_t *mic,
+                            const int16_t *post, const int16_t *render) {
+    float removed = 0, residual = 0, cross = 0, far = 0;
+    for (int i=0; i<CAT_VOICE_SAMPLES; ++i) {
+        float x = post[i], echo = mic[i] - x;
+        removed += echo * echo;
+        residual += x * x;
+        cross += echo * x;
+        far += (float)render[i] * render[i];
+    }
+    if (far <= CAT_VOICE_SAMPLES * 160.f * 160.f) {
+        guard->render_blocks = 0;
+        return 0;
+    }
+    if (guard->render_blocks < 5) ++guard->render_blocks;
+    if (guard->render_blocks <= 4 && residual > removed &&
+        residual < CAT_VOICE_SAMPLES * 225.f * 225.f) return 1;
+    return residual < .08f * removed && cross * cross < .125f * removed * residual;
+}
+
+// Echo can inflate the broadband noise estimate enough to hide a soft vowel.
+// Check for pitch in the spectral branch, then limit its recovery to the
+// projection of the time-aligned post-AEC signal and at most +4.1 dB.
+static float duplex_scale(CatVoiceDsp *dsp, int audible) {
+    float harmonic = harmonic_confidence(dsp->duplex.history, dsp->clean, audible);
+    if (harmonic <= .4f) return 0;
+    float energy = 0, dot = 0;
+    for (int i=0; i<CAT_VOICE_SAMPLES; ++i) {
+        float y = dsp->clean[i];
+        energy += y*y;
+        dot += y*dsp->previous[i];
+    }
+    if (energy <= CAT_VOICE_SAMPLES*25.f*25.f || dot <= energy) return 0;
+    return fminf(1.6f, dot/energy);
+}
+
 int cat_voice_process(CatVoiceDsp *dsp, int16_t *mic, const int16_t *playout) {
-    return cat_voice_process_scene(dsp, mic, playout, 1, 1, 0);
+    return cat_voice_process_scene(dsp, mic, playout, 1, 1, 0, 1);
 }
 
 int cat_voice_process_scene(CatVoiceDsp *dsp, int16_t *mic, const int16_t *playout,
-                            int echo_enabled, int noise_enabled, int music) {
+                            int echo_enabled, int noise_enabled, int music, int speaker) {
     int neural = dsp->model[0] && dsp->model[1], inference = 0;
+    int duplex = speaker && echo_enabled && dsp->echo && noise_enabled && neural && !music;
+    int candidate = 0;
+    struct DuplexGuard *guard = &dsp->duplex;
+    if (!duplex) memset(guard, 0, sizeof(*guard));
     if (echo_enabled && dsp->echo) {
         if (dsp->path) playout = path_reference(dsp->path, dsp->echo, mic, playout);
         speex_echo_cancellation(dsp->echo, mic, playout, dsp->clean);
+        if (duplex) candidate = duplex_candidate(guard, mic, dsp->clean, playout);
         memcpy(mic, dsp->clean, sizeof(dsp->clean));
     }
     if (noise_enabled && dsp->ns[0]) {
@@ -289,10 +340,24 @@ int cat_voice_process_scene(CatVoiceDsp *dsp, int16_t *mic, const int16_t *playo
         // Blend back only the aligned post-AEC signal. Both paths retain the
         // same lookahead and the transition never changes the music bus clock.
         if (music) voiced = fmaxf(voiced, .96f);
+        // Both denoisers emit the previous 10 ms. Use the matching decision,
+        // ramp both stereo channels together, and leave strong speech alone.
+        float prior_mix = guard->mix, prior_scale = guard->scale;
+        if (duplex) {
+            float scale = duplex_scale(dsp, guard->eligible && neural && vad >= .3f &&
+                                       probability >= 30 && power < 2.f*floor);
+            guard->eligible = candidate;
+            float release = prior_mix > .02f ? .35f : 0;
+            guard->mix = scale > 0 ? 1.f : release * prior_mix;
+            guard->scale = scale > 0 ? scale : release * prior_scale;
+        }
         float previous_mix = dsp->speech_mix;
         dsp->speech_mix += (voiced > previous_mix ? .9f : .08f) * (voiced - previous_mix);
         for (int i = 0; i < CAT_VOICE_FRAMES; ++i) {
             float dry = previous_mix + (dsp->speech_mix - previous_mix) * (i+1) / CAT_VOICE_FRAMES;
+            float fade = (i+1) / (float)CAT_VOICE_FRAMES;
+            float mix = prior_mix + (guard->mix - prior_mix) * fade;
+            float scale = prior_scale + (guard->scale - prior_scale) * fade;
             for (int c = 0; c < 2; ++c) {
                 int k = 2*i+c;
                 int16_t previous = dsp->previous[k];
@@ -302,6 +367,7 @@ int cat_voice_process_scene(CatVoiceDsp *dsp, int16_t *mic, const int16_t *playo
                     const float model = dsp->neural[c * CAT_VOICE_FRAMES + i];
                     wet += dsp->model_weight * (neural_gain * model - wet);
                 }
+                if (duplex) wet += scale*dsp->clean[k] - mix*wet;
                 mic[k] = clip_pcm((1-dry)*wet + dry*previous);
             }
         }

@@ -16,13 +16,24 @@ class RoomRecoveryTest {
     @Test fun everyNewFactoryGetsStereoDecodeAfterReleaseOrFallback() {
         var trials = ""
         for (fec in listOf(false, false, true, true)) {
-            val result = RoomAudioRuntime.create(fec, { trials = it }) {
+            val result = RoomAudioRuntime.create(fec, true, { trials = it }) {
                 assertTrue("WebRTC-IceHandshakeDtls/Enabled/" in trials)
                 assertEquals(fec, "WebRTC-FlexFEC-03-Advertised/Enabled/WebRTC-FlexFEC-03/Enabled/" in trials)
                 "WebRTC-Audio-OpusDecodeStereoByDefault/Enabled/" in trials
             }
             assertTrue(result)
             trials = ""
+        }
+    }
+
+    @Test fun roomDelayEstimatorIsRestoredOnRecoveryAndClearedForCalls() {
+        val baseline = "WebRTC-IceHandshakeDtls/Enabled/WebRTC-Audio-OpusDecodeStereoByDefault/Enabled/"
+        val estimator = "WebRTC-Audio-NetEqDelayManagerConfig/quantile:0.95,forget_factor:0.97,resample_interval_ms:40/"
+        var installed = ""
+        for (room in listOf(true, true, false, true)) {
+            RoomAudioRuntime.create(false, room, { installed = it }) {
+                assertEquals(if (room) baseline + estimator else baseline, installed)
+            }
         }
     }
 

@@ -1,6 +1,6 @@
 # CatRTC Android SDK
 
-**1.9.5 · Android 8.0+ · arm64-v8a / armeabi-v7a · JDK 17**
+**1.9.6 · Android 8.0+ · arm64-v8a / armeabi-v7a · JDK 17**
 
 用同一 AppID 下两个不同的 UID 加入同一语聊房，即可在 Android、iOS 和 Windows 之间收发语音。上麦后由用户控制麦克风，下麦后继续收听。网关与 SFU 由接入方部署。
 
@@ -33,13 +33,13 @@ android {
 }
 
 dependencies {
-    implementation("com.keke.catrtc:catrtc-android-sdk:1.9.5")
+    implementation("com.keke.catrtc:catrtc-android-sdk:1.9.6")
 }
 ~~~
 
-**从标准 Maven 接入升级**　只将原依赖版本改为 `1.9.5` 并重新编译。保留宿主和 IM 的 Protobuf 依赖。若试用过临时兼容包，先移除该包、对应本地仓库和临时排除规则。若宿主还单独依赖原版 LiveKit，请先检查依赖树，避免同一 APK 包含两份 LiveKit。
+**从标准 Maven 接入升级**　只将原依赖版本改为 `1.9.6` 并重新编译。保留宿主和 IM 的 Protobuf 依赖。若试用过临时兼容包，先移除该包、对应本地仓库和临时排除规则。若宿主还单独依赖原版 LiveKit，请先检查依赖树，避免同一 APK 包含两份 LiveKit。
 
-需要本地源时，从 [Android 发行页](https://github.com/qssisok/catrtc-android-sdk/releases/tag/v1.9.5) 下载 `catrtc-maven.zip`，按 SHA256SUMS 校验并解压至项目根目录的 catrtc-maven 文件夹。将第一个仓库的 URL 表达式替换为 `uri(rootDir.resolve("catrtc-maven"))`。第三方依赖仍从 Google Maven、Maven Central 和上述 JitPack 源获取。
+需要本地源时，从 [Android 发行页](https://github.com/qssisok/catrtc-android-sdk/releases/tag/v1.9.6) 下载 `catrtc-maven.zip`，按 SHA256SUMS 校验并解压至项目根目录的 catrtc-maven 文件夹。将第一个仓库的 URL 表达式替换为 `uri(rootDir.resolve("catrtc-maven"))`。第三方依赖仍从 Google Maven、Maven Central 和上述 JitPack 源获取。
 
 ## 语聊房接入
 
@@ -151,6 +151,12 @@ class RoomAudio(
     fun leave(done: () -> Unit) = rtc.leaveChannel(done)
 }
 ~~~
+
+## 1.9.6 · 外放双讲与接收延迟
+
+升级依赖后，语聊房自动请求低延迟媒体输出，实际效果取决于设备和网络。双方同时说话时，已识别外放的立体声软件回声消除与降噪链路会保护较轻的人声。无需额外开关，保留原有鉴权与麦位流程。
+
+真机外放听感与端到端延迟尚未验收。部分双讲场景可能增加残余回声，弱网恢复加快时也可能增加丢包补偿。建议在目标机型上分别测试双方同时起音、轻声与大声换边、闭麦重开和弱网恢复，并在水晶球核对 SDK 版本、音频路由、接收缓冲和补偿采样。
 
 ## 1.9.5 · 收发统计兼容性
 

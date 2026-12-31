@@ -5,7 +5,7 @@ plugins {
 }
 
 group = "com.keke.catrtc"
-version = "1.9.5"
+version = "1.9.6"
 
 // Resolve the two original binaries only as inputs to the SDK build.
 // Neither must enter the consumer's dependency graph.

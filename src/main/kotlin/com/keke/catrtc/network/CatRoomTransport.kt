@@ -66,9 +66,18 @@ internal fun stereoMusicInput(media: Boolean, profile: CatAudioProfile, enabled:
 // factory. Reinstall the decoder setting immediately before each new factory,
 // including backup endpoints. Keep the LiveKit 2.32 default trials intact.
 internal object RoomAudioRuntime {
-    @Synchronized fun <T> create(flexFec: Boolean, install: (String) -> Unit, factory: () -> T): T {
+    // M150 samples arrival-delay peaks over this interval. A shorter history
+    // lets NetEq recover after a burst without flushing late packets. This
+    // interval is not a fixed playout delay or a limit on buffer capacity.
+    private const val ROOM_DELAY_ESTIMATOR = "WebRTC-Audio-NetEqDelayManagerConfig/" +
+        "quantile:0.95,forget_factor:0.97,resample_interval_ms:40/"
+
+    @Synchronized fun <T> create(
+        flexFec: Boolean, mediaRoom: Boolean, install: (String) -> Unit, factory: () -> T
+    ): T {
         val fec = if (flexFec) "WebRTC-FlexFEC-03-Advertised/Enabled/WebRTC-FlexFEC-03/Enabled/" else ""
-        install("WebRTC-IceHandshakeDtls/Enabled/" + fec + "WebRTC-Audio-OpusDecodeStereoByDefault/Enabled/")
+        val delay = if (mediaRoom) ROOM_DELAY_ESTIMATOR else ""
+        install("WebRTC-IceHandshakeDtls/Enabled/" + fec + "WebRTC-Audio-OpusDecodeStereoByDefault/Enabled/" + delay)
         return factory()
     }
 }
@@ -362,6 +371,7 @@ internal class CatRoomTransport(
             javaAudioDeviceModuleCustomizer = {
                 // Some devices report a narrowband native default even for USAGE_MEDIA.
                 it.setSampleRate(48_000)
+                    .setUseLowLatency(true)
                     .setUseStereoOutput(!voice)
                     .setUseStereoInput(s.stereoInput)
                     .setPlaybackSamplesReadyCallback { frame ->
@@ -376,7 +386,7 @@ internal class CatRoomTransport(
             val network = context.getSystemService(ConnectivityManager::class.java)
             RoomRecovery(offline = { network?.activeNetwork == null })
         } else null
-        return RoomAudioRuntime.create(LiveKit.enableFlexFec, PeerConnectionFactory::initializeFieldTrials) {
+        return RoomAudioRuntime.create(LiveKit.enableFlexFec, media, PeerConnectionFactory::initializeFieldTrials) {
             LiveKit.create(context, RoomOptions(e2eeOptions = encryption, reconnectPolicy = recovery,
                 audioTrackCaptureDefaults = capture, audioTrackPublishDefaults = publish),
                 LiveKitOverrides(audioOptions = audio))

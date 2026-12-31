@@ -181,7 +181,7 @@ static int test_bypass(void) {
     dsp = cat_voice_create(1, 3);
     if (!dsp) return 1;
     for (int frame=0; frame<30; ++frame) {
-        failed += cat_voice_process_scene(dsp, &mic[0][0], &ref[0][0], 0, 0, 0);
+        failed += cat_voice_process_scene(dsp, &mic[0][0], &ref[0][0], 0, 0, 0, 1);
         failed += memcmp(mic,ref,sizeof(mic)) != 0;
     }
     cat_voice_destroy(dsp);
@@ -229,6 +229,96 @@ static int test_opposed_path(int invert_render, int invert_mic) {
     return failed;
 }
 
+// Separately score the near signal and delayed loudspeaker reference. The
+// one-frame lookahead of the denoiser is not part of the acoustic delay.
+typedef struct { double near, echo, output, near_out, echo_out, cross; } DuplexScore;
+
+static double near_gain(DuplexScore s) {
+    // Project out the echo component before computing near gain.
+    double p = s.cross / fmax(1., s.echo);
+    return 20*log10((s.near_out-p*s.echo_out)/(s.near-p*s.cross));
+}
+
+typedef struct { double erle, solo, onset, together, strong, weak, leak; } DuplexMetrics;
+
+static int test_duplex(int level, int speaker, DuplexMetrics *metrics) {
+    CatVoiceDsp *dsp = cat_voice_create(1, level);
+    if (!dsp) return 1;
+    short render[N][2], mic[N][2], history[8][N][2] = {0};
+    double voice[N][2] = {0}, echo[N][2] = {0};
+    enum { FAR, SOLO, STRONG, WEAK, ONSET, TOGETHER, COUNT };
+    DuplexScore scores[COUNT] = {0};
+    int inferred = 0;
+    seed = 817313u;
+    // Near solo, far solo, then 200 ms syllables over sustained far voice.
+    // In the last cycle both voices start together after a pause.
+    for (int b=0; b<=1200; ++b) {
+        int slot = b%200;
+        int far = b>=200 && (b<1000 || slot>=15);
+        int strong = slot>=150 && slot<170;
+        int near = b<200 ? slot>=100 && slot<120 : b>=600 &&
+            ((slot>=15 && slot<35) || (slot>=50 && slot<70) || (slot>=110 && slot<130) || strong);
+        double current[N][2], reflection[N][2];
+        for (int i=0; i<N; ++i) {
+            double t = 6.283185307179586 * (b*N+i)/RATE;
+            double pitch = 184*t + 6*sin(4*t);
+            double far_voice = 2700*sin(pitch) + 1800*sin(4*pitch) + 3600*noise();
+            double syllable = sin(229*t+9*sin(3*t)) + .65*sin(881*t+4*sin(7*t)) + .35*sin(1552*t);
+            for (int c=0; c<2; ++c) {
+                render[i][c] = far ? (short)(far_voice+1800*noise()) : 0;
+                reflection[i][c] = .34*history[(b+4)%8][i][c]+.119*history[(b+1)%8][i][1-c];
+                history[b%8][i][c] = render[i][c];
+                current[i][c] = near ? (strong?1900:130)*syllable*(1-.15*c) : 0;
+                mic[i][c] = (short)(reflection[i][c]+current[i][c]+65*noise());
+            }
+        }
+        inferred += cat_voice_process_scene(dsp,&mic[0][0],&render[0][0],1,1,0,speaker);
+        int a = b-1, s = a%200;
+        int kind = -1;
+        if (a>=100 && a<120) kind = SOLO;
+        if (a>=400 && a<600) kind = FAR;
+        if (a>=600) {
+            if (s>=15 && s<25) kind = a<1000 ? ONSET : TOGETHER;
+            if ((s>=50 && s<70) || (s>=110 && s<130)) kind = WEAK;
+            if (s>=150 && s<170) kind = STRONG;
+        }
+        if (kind>=0) {
+            DuplexScore *q = &scores[kind];
+            for (int i=0; i<N; ++i) for (int c=0; c<2; ++c) {
+                double v=voice[i][c], e=echo[i][c], y=mic[i][c];
+                q->near+=v*v; q->echo+=e*e; q->output+=y*y;
+                q->near_out+=v*y; q->echo_out+=e*y; q->cross+=v*e;
+            }
+        }
+        memcpy(voice,current,sizeof(voice));
+        memcpy(echo,reflection,sizeof(echo));
+    }
+    cat_voice_destroy(dsp);
+    double erle=10*log10(scores[FAR].echo/fmax(1.,scores[FAR].output));
+    double solo=near_gain(scores[SOLO]), onset=near_gain(scores[ONSET]);
+    double strong=near_gain(scores[STRONG]), weak=near_gain(scores[WEAK]);
+    double together=near_gain(scores[TOGETHER]);
+    DuplexScore w=scores[WEAK];
+    double leak=fabs((w.echo_out-w.cross*w.near_out/w.near)/(w.echo-w.cross*w.cross/w.near));
+    *metrics = (DuplexMetrics){erle,solo,onset,together,strong,weak,leak};
+    printf("Duplex NS%d %s far ERLE %.2f, near solo %.2f, onset %.2f, simultaneous %.2f, "
+           "strong %.2f, weak %.2f, residual echo %.2f dB\n",
+           level,speaker?"speaker":"control",erle,solo,onset,together,strong,weak,20*log10(leak));
+    return !inferred;
+}
+
+static int compare_duplex(int level) {
+    // Identical synthetic room and seed. Only the speaker protection changes.
+    DuplexMetrics control, speaker;
+    if (test_duplex(level,0,&control) || test_duplex(level,1,&speaker)) return 1;
+    return !(speaker.erle>28 && speaker.erle>=control.erle-.5 && speaker.leak<.032 &&
+             fabs(speaker.solo-control.solo)<.1 && fabs(speaker.strong-control.strong)<.25 &&
+             fabs(speaker.solo)<3 && fabs(speaker.strong)<3 &&
+             fabs(speaker.onset)<6 && speaker.onset>control.onset+4 &&
+             fabs(speaker.together)<6 && speaker.together>control.together+.5 &&
+             fabs(speaker.weak)<4 && speaker.weak>control.weak+2);
+}
+
 int main(void) {
     int failed=test_echo(0);
     failed+=test_echo(1);
@@ -240,5 +330,6 @@ int main(void) {
     failed+=test_opposed_path(1,0);
     failed+=test_opposed_path(0,1);
     failed+=test_opposed_path(1,1);
+    for (int level=1; level<=3; ++level) failed+=compare_duplex(level);
     return failed;
 }

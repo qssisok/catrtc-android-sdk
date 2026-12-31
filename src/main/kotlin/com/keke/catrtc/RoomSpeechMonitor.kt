@@ -142,13 +142,16 @@ internal class RoomSpeechMonitor(
             if (stereo) right[i] = buffer.getShort(i * stride + 2).toFloat()
         }
         detect(p, stereo)
-        if (guardLeft.feedbackSuppressed || (stereo && guardRight.feedbackSuppressed)) {
+        // This block's notch takes priority over speech recovery. The
+        // telemetry flag accumulates past blocks and must not gate audio.
+        val suppressingFeedback = guardLeft.feedbackSuppressed || (stereo && guardRight.feedbackSuppressed)
+        if (suppressingFeedback) {
             for (i in left.indices) {
                 buffer.putShort(i * stride, left[i].toInt().toShort())
                 if (stereo) buffer.putShort(i * stride + 2, right[i].toInt().toShort())
             }
         }
-        if (p.aec || p.ns) filter?.process(buffer, channels, p.aec, p.ns, musicNow)
+        if (p.aec || p.ns) filter?.process(buffer, channels, p.aec, p.ns, musicNow, p.speaker && !suppressingFeedback)
         if (p.agc) {
             for (i in left.indices) {
                 left[i] = buffer.getShort(i * stride).toFloat()
