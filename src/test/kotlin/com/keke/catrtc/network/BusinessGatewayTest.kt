@@ -24,7 +24,9 @@ class BusinessGatewayTest {
         assertThrows(IllegalArgumentException::class.java) { client.fetchRoute("other", "42") }
     }
 
-    private fun exercise(application: Boolean) {
+    @Test fun boundTicketSendsItsSceneAndUsesTheUpdatedCredentialForRecovery() = exercise(true, true)
+
+    private fun exercise(application: Boolean, bound: Boolean = false) {
         val app = "app10001"
         val physical = "app10001:42"
         val claims = JSONObject().put("app_id", app).put("room_id", "42").put("sub", "me")
@@ -37,7 +39,7 @@ class BusinessGatewayTest {
         val headers = CopyOnWriteArrayList<String>()
         val reports = CopyOnWriteArrayList<JSONObject>()
         val worker = thread(isDaemon = true) {
-            repeat(4) {
+            repeat(if (bound) 5 else 4) {
                 server.accept().use { socket ->
                     socket.soTimeout = 5000
                     val reader = socket.getInputStream().bufferedReader()
@@ -67,7 +69,10 @@ class BusinessGatewayTest {
         try {
             var number = 0
             val base = "http://127.0.0.1:" + server.localPort
-            val client = if (!application) CatGatewayClient(base) { "biz" + (++number) }
+            val first = joinTicket { put("scene", "1v1_voice") }
+            val renewed = joinTicket { put("scene", "1v1_voice").put("can_publish", true) }
+            val client = if (bound) CatGatewayClient.fromBusinessToken("$base/", app, first, true)
+            else if (!application) CatGatewayClient(base) { "biz" + (++number) }
             else CatGatewayClient(base, app, "me", allowInsecureDevelopment = true) { user, room ->
                 assertEquals("me", user)
                 assertEquals("42", room)
@@ -79,6 +84,14 @@ class BusinessGatewayTest {
             assertEquals("west",cfg.region)
             assertEquals("node-a",cfg.nodeId)
             assertEquals("west",reports.first().getString("preferred_region"))
+            if (bound) {
+                assertEquals("1v1_voice", reports.first().getString("scene"))
+                assertTrue(client.updateBusinessToken(renewed))
+                assertFalse(client.updateBusinessToken(joinTicket()))
+                assertThrows(IllegalStateException::class.java) {
+                    client.reportTelemetry(cfg.copy(roomId = "another"), "leave", null)
+                }
+            }
             assertEquals(cfg.routeVersion, client.fetchRoute("me", "42").routeVersion)
             client.reportFallback("me", "42", 2001, "test", routeVersion = cfg.routeVersion)
             val call = com.keke.catrtc.CallQuality { 55L }
@@ -90,9 +103,15 @@ class BusinessGatewayTest {
             for (key in listOf("region", "node_id","route_version","preferred_region"))
                 assertFalse(reports.last().has(key))
             val expected = if (application) "me" else "null"
-            assertEquals(listOf("token POST Bearer biz1 $expected", "route GET Bearer biz2 $expected",
+            if (bound) {
+                assertEquals(cfg.routeVersion, client.fetchTokenSession("42").routeVersion)
+                assertEquals("1v1_voice", reports.last().getString("scene"))
+                assertTrue(headers == listOf("token POST Bearer $first me", "route GET Bearer $renewed me",
+                    "fallback POST Bearer $renewed me", "telemetry POST Bearer " + cfg.token + " me",
+                    "token POST Bearer $renewed me"))
+            } else assertEquals(listOf("token POST Bearer biz1 $expected", "route GET Bearer biz2 $expected",
                 "fallback POST Bearer biz3 $expected", "telemetry POST Bearer " + cfg.token + " me"), headers)
-            assertEquals(List(4) { if (application) app else null }, apps)
+            assertEquals(List(if (bound) 5 else 4) { if (application) app else null }, apps)
             if (application) {
                 assertEquals(physical, cfg.signalRoom)
                 assertEquals("42", reports.last().getString("room_id"))
@@ -107,7 +126,7 @@ class BusinessGatewayTest {
             assertThrows(IllegalArgumentException::class.java) {
                 client.fetchTokenSession("me", "42", deviceModel = "model", osVersion = "35", developmentSeat = true)
             }
-            assertEquals(3, number)
+            assertEquals(if (bound) 0 else 3, number)
         } finally {
             server.close()
             worker.join(1000)

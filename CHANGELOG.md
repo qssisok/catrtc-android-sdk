@@ -1,5 +1,11 @@
 # CatRTC Android SDK 版本记录
 
+## 1.9.4
+
+- 新增 `CatGatewayClient.fromBusinessToken`，通过网关根地址、AppID 和服务端业务 Token 绑定用户、房间及场景。保留原 UID 和取票回调构造方式。
+- 新增只读 `businessRoomId` 与 `updateBusinessToken`。更新后调用 `renewToken` 换取当前媒体凭证。业务权限由网关验签并确认，客户端不会根据票面自行开放麦克风。
+- 取票和恢复按票据选择 `party_voice` 或 `1v1_voice`，保持媒体音、3A 和双声道策略。
+
 ## 1.9.3
 
 - Maven 依赖和水晶球上报的 SDK 版本统一为 1.9.3。音频处理和公开接口沿用 1.9.2，常规通话兼容 1.9.1 网关。

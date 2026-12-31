@@ -32,8 +32,46 @@ class CatGatewayClient private constructor(
     val appId: String?,
     val userId: String?,
     private val development: Boolean,
-    private val appProvider: ((String, String) -> String)?
+    private val appProvider: ((String, String) -> String)?,
+    initialTicket: BusinessTicket? = null
 ) {
+    companion object {
+        /** Bind a server-issued catrtc-join JWT to a gateway origin. No AppSecret belongs here. */
+        @JvmStatic @JvmOverloads
+        fun fromBusinessToken(
+            baseUrl: String,
+            appId: String,
+            businessToken: String,
+            allowInsecureDevelopment: Boolean = false
+        ): CatGatewayClient {
+            val url = try { java.net.URI(baseUrl) } catch (_: Exception) { null }
+            require(url != null && url.host != null && url.rawUserInfo == null &&
+                url.rawQuery == null && url.rawFragment == null && url.rawPath in listOf("", "/") &&
+                (url.port == -1 || url.port in 1..65535) && !url.rawAuthority.endsWith(':') &&
+                (url.scheme == "https" || allowInsecureDevelopment && url.scheme == "http")) {
+                "Expected an HTTPS gateway origin"
+            }
+            require(appId.matches(Regex("[A-Za-z0-9]{8,32}"))) { "Invalid application" }
+            val ticket = requireNotNull(BusinessTicket.read(appId, businessToken)) { "Invalid business ticket" }
+            return CatGatewayClient(baseUrl, null, appId, ticket.uid, allowInsecureDevelopment, null, ticket)
+        }
+    }
+
+    // A single immutable snapshot per operation. Updates can only replace the same scope.
+    @Volatile private var boundTicket = initialTicket
+
+    /** Null for the original provider and development constructors. */
+    val businessRoomId: String? get() = boundTicket?.room
+
+    /** Replace the ticket for subsequent requests. Call renewToken to update active media. */
+    fun updateBusinessToken(businessToken: String): Boolean {
+        val current = boundTicket ?: return false
+        val next = BusinessTicket.read(checkNotNull(appId), businessToken) ?: return false
+        if (next.uid != current.uid || next.room != current.room || next.scene != current.scene) return false
+        boundTicket = next
+        return true
+    }
+
     @JvmOverloads constructor(baseUrl: String, businessToken: (() -> String)? = null) :
         this(baseUrl, businessToken, null, null, false, null)
 
@@ -53,7 +91,8 @@ class CatGatewayClient private constructor(
     }
 
     internal fun owns(session: CatRtcSessionConfig) =
-        appId == session.appId && (appId == null || (userId == session.uid && !session.mediaRoomId.isNullOrBlank()))
+        appId == session.appId && (appId == null || (userId == session.uid && !session.mediaRoomId.isNullOrBlank() &&
+            (businessRoomId == null || businessRoomId == session.roomId)))
 
     private fun checkApplication(data: JSONObject) {
         check(if (appId == null) data.isNull("app_id") else data.opt("app_id") == appId) {
@@ -76,11 +115,12 @@ class CatGatewayClient private constructor(
         }
 
     private fun businessHeaders(uid: String, roomId: String, isHost: Boolean = false, seat: Boolean? = null): Map<String, String> {
-        if (appProvider != null) {
+        val bound = boundTicket
+        if (bound != null || appProvider != null) {
             require(uid == userId && roomId.isNotBlank() && !isHost && seat == null) {
                 "Invalid application user, room or seat hint"
             }
-            val ticket = appProvider.invoke(uid, roomId)
+            val ticket = bound?.value(uid, roomId) ?: checkNotNull(appProvider).invoke(uid, roomId)
             require(ticket.isNotEmpty() && ticket.all { it in '!'..'~' }) { "Invalid room ticket" }
             return mapOf("X-Keke-UID" to uid, "Authorization" to "Bearer $ticket")
         }
@@ -101,7 +141,7 @@ class CatGatewayClient private constructor(
     fun fetchRoute(uid: String, roomId: String): CatRoomRoute {
         require(uid.isNotBlank() && roomId.isNotBlank())
         val room = URLEncoder.encode(roomId, "UTF-8")
-        val root = JSONObject(request("${baseUrl.trimEnd('/')}/v2/rtc/route?room_id=$room", null, businessHeaders(uid, roomId)))
+        val root = parseReply(request("${baseUrl.trimEnd('/')}/v2/rtc/route?room_id=$room", null, businessHeaders(uid, roomId)))
         check(root.optInt("code", -1) == 0) { "Route unavailable" }
         val data = root.getJSONObject("data")
         checkApplication(data)
@@ -113,15 +153,16 @@ class CatGatewayClient private constructor(
     fun fetchTokenSession(
         uid: String,
         roomId: String,
-        scene: String = "party_voice",
-        deviceModel: String = android.os.Build.MODEL,
-        osVersion: String = android.os.Build.VERSION.RELEASE,
+        scene: String = boundTicket?.scene ?: "party_voice",
+        deviceModel: String = android.os.Build.MODEL.orEmpty(),
+        osVersion: String = android.os.Build.VERSION.RELEASE.orEmpty(),
         preferSoundCard: Boolean = false,
         isHost: Boolean = false,
         // Honored only by an isolated development gateway. Production seats are server-side.
         developmentSeat: Boolean? = null,
         preferredRegion: String? = null
     ): CatRtcSessionConfig {
+        boundTicket?.let { require(scene == it.scene) { "Mismatched business ticket scene" } }
         val body = JSONObject().apply {
             put("room_id", roomId)
             put("scene", scene)
@@ -134,8 +175,8 @@ class CatGatewayClient private constructor(
         }
         val headers = businessHeaders(uid, roomId, isHost, developmentSeat)
         val respJson = request("${baseUrl.trimEnd('/')}/v2/rtc/token", body.toString(), headers)
-        val root = JSONObject(respJson)
-        check(root.optInt("code", -1) == 0) { "fetchTokenSession failed: ${root.optString("message")}" }
+        val root = parseReply(respJson)
+        check(root.optInt("code", -1) == 0) { "fetchTokenSession failed (${root.optInt("code", -1)})" }
         return parseSessionData(root.getJSONObject("data")).also {
             check(it.uid == uid && it.roomId == roomId && it.token.isNotBlank()) { "Mismatched session" }
         }
@@ -160,7 +201,7 @@ class CatGatewayClient private constructor(
         val headers = businessHeaders(uid, roomId, isHost)
 
         val respJson = request("${baseUrl.trimEnd('/')}/v2/rtc/fallback", body.toString(), headers)
-        val root = JSONObject(respJson)
+        val root = parseReply(respJson)
         check(root.optInt("code", -1) == 0) { "Fallback evaluation failed" }
         val data = root.getJSONObject("data")
         checkApplication(data)
@@ -194,9 +235,16 @@ class CatGatewayClient private constructor(
             .put("audio_profile", session.audioProfile.wireValue)
         val headers = mapOf("X-Keke-UID" to session.uid, "Authorization" to "Bearer " + session.token)
         val response = request(baseUrl.trimEnd('/') + "/v2/rtc/telemetry", body.toString(), headers, telemetry = true)
-        val reply = JSONObject(response)
+        val reply = parseReply(response)
         check(reply.optInt("code", -1) == 0) { "Telemetry rejected" }
         return reply.optJSONObject("data")?.opt("rejoin_required") == true
+    }
+
+    private fun parseReply(body: String): JSONObject = try {
+        JSONObject(body)
+    } catch (_: org.json.JSONException) {
+        // A gateway or proxy may echo the submitted credential in an invalid response.
+        throw IllegalStateException("Invalid gateway response")
     }
 
     private fun parseSessionData(d: JSONObject): CatRtcSessionConfig {

@@ -1,6 +1,6 @@
 # CatRTC Android SDK
 
-**1.9.3 · Android 8.0+ · arm64-v8a / armeabi-v7a · JDK 17**
+**1.9.4 · Android 8.0+ · arm64-v8a / armeabi-v7a · JDK 17**
 
 用同一 AppID 下两个不同的 UID 加入同一语聊房，即可在 Android、iOS 和 Windows 之间收发语音。上麦后由用户控制麦克风，下麦后继续收听。网关与 SFU 由接入方部署。
 
@@ -33,18 +33,18 @@ android {
 }
 
 dependencies {
-    implementation("com.keke.catrtc:catrtc-android-sdk:1.9.3")
+    implementation("com.keke.catrtc:catrtc-android-sdk:1.9.4")
 }
 ~~~
 
-需要本地源时，从 [Android 发行页](https://github.com/qssisok/catrtc-android-sdk/releases/tag/v1.9.3) 下载 `catrtc-maven.zip`，按 SHA256SUMS 校验并解压至项目根目录的 catrtc-maven 文件夹。将第一个仓库的 URL 表达式替换为 `uri(rootDir.resolve("catrtc-maven"))`。第三方依赖仍从 Google Maven、Maven Central 和上述 JitPack 源获取。
+需要本地源时，从 [Android 发行页](https://github.com/qssisok/catrtc-android-sdk/releases/tag/v1.9.4) 下载 `catrtc-maven.zip`，按 SHA256SUMS 校验并解压至项目根目录的 catrtc-maven 文件夹。将第一个仓库的 URL 表达式替换为 `uri(rootDir.resolve("catrtc-maven"))`。第三方依赖仍从 Google Maven、Maven Central 和上述 JitPack 源获取。
 
 ## 语聊房接入
 
 1. 在开发者平台创建应用，用 AppID 初始化客户端。AppSecret 仅保存在业务服务端。业务服务先校验登录用户、房间准入和麦位，再为该 AppID、UID 和业务房间签发短期入房 Token。
-2. 调用下方的 `applicationGateway`。传入 HTTPS 网关和取票函数，函数按 UID 与房间 ID 返回有效 Token 原文，去掉 Bearer 前缀。SDK 会在后台取票、续期、重连、查询路由和上报降级时调用它。票据应匹配当前麦位。遥测仅使用网关换发的媒体凭证。
-3. 创建 RoomAudio，传入同一个网关、CatRtcEventListener 实现和采样处理函数。调用 `join(roomId)`，收到 0 后以听众身份收听。收到 `onTokenPrivilegeWillExpire` 时调用 `renew`。回调返回 false 时应先核对房间、麦位、票据和网络，再决定是否重试。
-4. 需要先选路或指定首选地域时，在后台线程调用 `requestSession`，以返回的服务商、声道能力和路由版本为准。CatRTC 的会话可交给 `join(config)`，其他服务商的会话转交对应引擎。两种入房方式选一种即可。
+2. 调用 `applicationGateway(baseUrl, appId, businessToken)`。网关使用 HTTPS 根地址，可带端口和末尾斜杠，不能带业务路径、查询参数、片段或登录信息。传入服务端签发的 `catrtc-join` 业务 Token 原文，不加 Bearer 前缀。请勿打印或持久化票据。客户端从票中读取用户、房间与场景，最终由网关验签和授权。仅隔离测试时可显式允许 HTTP/WS。
+3. 创建 `RoomAudio`，传入同一个网关、事件监听器和采样处理函数。调用 `joinBound`，收到 0 后以听众身份收听。核对当前登录账号与 `gateway.userId`、当前业务房间与 `gateway.businessRoomId`。在业务票过期前和收到 `onTokenPrivilegeWillExpire` 时，由宿主向业务后端申请新票，串行调用 `renewBusinessToken`。失败后核对鉴权、网络和房间状态。身份、房间或场景变更时先退房，再创建新实例。
+4. 需要指定首选地域时，在后台线程调用 `requestSession`，传入与票据一致的 UID 和房间号，以返回的声道能力和路由版本为准。将返回会话交给 `join(config)`。两种入房方式选一种即可。
 5. 用户点击上麦后，申请 RECORD_AUDIO 运行时权限。Android 12 及以上访问蓝牙设备信息时申请 BLUETOOTH_CONNECT。等待业务服务确认 SFU 已授权，再调用 takeSeat。主播默认可以保持闭麦，由用户主动开麦。
 6. 闭麦调用 mute(true)，恢复时传 false。下麦立即停止本地发布，并让业务服务收回发布权限。退出页面或切换房间前调用 leave，等回调完成后再入房。
 
@@ -53,6 +53,10 @@ import android.content.Context
 import com.keke.catrtc.*
 import com.keke.catrtc.network.CatGatewayClient
 
+fun applicationGateway(baseUrl: String, appId: String, businessToken: String) =
+    CatGatewayClient.fromBusinessToken(baseUrl, appId, businessToken)
+
+// 原有按用户、房间自动取票的应用也可继续使用回调方式。
 fun applicationGateway(
     baseUrl: String,
     appId: String,
@@ -87,7 +91,7 @@ fun describeNetwork(s: CatMediaSample): String = listOfNotNull(
 
 class RoomAudio(
     context: Context,
-    gateway: CatGatewayClient,
+    private val gateway: CatGatewayClient,
     listener: CatRtcEventListener,
     sample: (CatMediaSample) -> Unit
 ) {
@@ -102,6 +106,13 @@ class RoomAudio(
 
     fun setSoundCardMode(mode: String) = rtc.setSoundCardMode(mode)
     fun setAudio3A(aec: Boolean, ans: Boolean, agc: Boolean) = rtc.setAudio3A(aec, ans, agc)
+
+    fun joinBound(result: (Int) -> Unit) =
+        rtc.joinRoom(requireNotNull(gateway.businessRoomId), result)
+
+    fun renewBusinessToken(next: String, result: (Boolean) -> Unit) {
+        if (gateway.updateBusinessToken(next)) rtc.renewToken(result) else result(false)
+    }
 
     fun join(roomId: String, result: (Int) -> Unit) = rtc.joinRoom(roomId, result)
 
@@ -139,9 +150,15 @@ class RoomAudio(
 }
 ~~~
 
+## 1.9.4 · 按业务票绑定房间
+
+更新依赖后重新编译应用，进房后在水晶球核对 SDK 版本。新入口从业务票读取 `party_voice` 或 `1v1_voice`，取票、重连和续期沿用相同场景。只在当前应用、账号、房间和场景一致时替换票据，格式或范围校验失败时保留原票。替换只影响后续请求，需再调用 `renewToken` 更新当前媒体连接。麦位仍须由业务服务授权，遥测继续使用媒体票。请勿将媒体 JWT、AppSecret 或管理凭据传给新入口。
+
+原有 `CatGatewayClient(baseUrl, appId, uid, tokenProvider = ticket)` 保持兼容，适合反向代理有路径前缀或由宿主在每次请求时提供新票的场景。此时 `businessRoomId` 为空，使用 `join(roomId)` 和 `renew`，无需调用 `updateBusinessToken`。
+
 ## 1.9.3 · 升级与整房切换
 
-更新依赖并重新编译宿主应用。进房后在水晶球核对 SDK 版本为 1.9.3。常规通话兼容 1.9.1 网关，音频处理和公开接口沿用 1.9.2。
+1.9.3 的常规通话兼容 1.9.1 网关，音频处理和公开接口沿用 1.9.2。
 
 上述 AppID 接入仅使用 CatRTC。非租户房间如需在声网和 CatRTC 之间整房切换，需先升级至 1.9.3 网关，再由业务宿主集成两个引擎、分别取票并复核房间路由版本。离开旧引擎后按当前麦位及静音意图加入目标引擎，收到入会确认后再上报结果。入会成功后仍需核对双向收发。SDK 不包含声网，也不会自动切换引擎。
 
