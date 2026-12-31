@@ -1,5 +1,11 @@
 # CatRTC Android SDK 版本记录
 
+## 1.9.5
+
+- 修复同时使用完整版 Protobuf 的宿主在首次采集收发统计时可能触发的 `LivekitMetrics` 时间戳类型校验崩溃。
+- 主 AAR 内置 LiveKit 2.32.0 及其独立的 Protobuf Lite 运行库和混淆规则。标准 Maven 接入只需改版本，保留 IM 依赖。无需额外兼容包。
+- 沿用 1.9.4 的业务票、媒体权限和音频处理接口。水晶球上报的 SDK 版本更新为 1.9.5。
+
 ## 1.9.4
 
 - 新增 `CatGatewayClient.fromBusinessToken`，通过网关根地址、AppID 和服务端业务 Token 绑定用户、房间及场景。保留原 UID 和取票回调构造方式。

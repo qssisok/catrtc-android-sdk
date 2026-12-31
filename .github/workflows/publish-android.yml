@@ -44,6 +44,12 @@ jobs:
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             test "$(basename "$aar")" = "catrtc-android-sdk-${GITHUB_REF_NAME#v}.aar"
           fi
+          unzip -p "$aar" libs/catrtc-media.jar > "$RUNNER_TEMP/isolated.jar"
+          unzip -Z1 "$RUNNER_TEMP/isolated.jar" > "$RUNNER_TEMP/classes"
+          grep -Fx 'com/catrtc/protobuf/Timestamp.class' "$RUNNER_TEMP/classes"
+          grep -Fx 'livekit/LivekitMetrics$MetricSample.class' "$RUNNER_TEMP/classes"
+          if grep -q '^com/google/protobuf/' "$RUNNER_TEMP/classes"; then exit 1; fi
+          unzip -p "$aar" assets/catrtc-livekit/NOTICE | cmp - tools/isolated_livekit/NOTICE
           unzip -p "$aar" assets/catrtc-speexdsp-LICENSE.txt | cmp - src/main/cpp/speexdsp/COPYING
           unzip -p "$aar" assets/catrtc-rnnoise-LICENSE.txt | cmp - src/main/cpp/rnnoise/COPYING
           for abi in arm64-v8a armeabi-v7a; do
@@ -179,7 +185,7 @@ jobs:
           fi
           cp "repository/$root/"*.aar .
           sha256sum *.aar *.zip > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" *.aar *.zip SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag "${release_args[@]}" --title "CatRTC Android $GITHUB_REF_NAME" --notes "Android SDK $version for Android 8+ ARM devices. Sound card modes, 3A protection, remote mute metering and local sound effects. See the versioned README for integration and device limits."
+          gh release create "$GITHUB_REF_NAME" *.aar *.zip SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag "${release_args[@]}" --title "CatRTC Android $GITHUB_REF_NAME" --notes "Android SDK $version for Android 8+ ARM devices. Isolates Protobuf Lite inside the SDK to fix LiveKit metrics VerifyError with full Protobuf hosts. Upgrade the existing Maven version only. See the versioned README for integration and device limits."
           cd repository
           for f in "$root"/*.{aar,pom,jar,module}; do
             curl --fail --retry 2 -u "$GITHUB_ACTOR:$GH_TOKEN" --upload-file "$f" "https://maven.pkg.github.com/$GITHUB_REPOSITORY/$f"

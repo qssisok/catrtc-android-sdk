@@ -1,6 +1,6 @@
 # CatRTC Android SDK
 
-**1.9.4 · Android 8.0+ · arm64-v8a / armeabi-v7a · JDK 17**
+**1.9.5 · Android 8.0+ · arm64-v8a / armeabi-v7a · JDK 17**
 
 用同一 AppID 下两个不同的 UID 加入同一语聊房，即可在 Android、iOS 和 Windows 之间收发语音。上麦后由用户控制麦克风，下麦后继续收听。网关与 SFU 由接入方部署。
 
@@ -21,7 +21,7 @@ maven {
 }
 ~~~
 
-在应用模块的 build.gradle.kts 中合并以下配置。示例使用 AGP 8.5.2、Kotlin 1.9.24 和 JDK 17。开启 AndroidX，compileSdk 至少为 34，minSdk 至少为 26。Maven 会解析 LiveKit Android 2.32.0、WebRTC 150.7871.10、Oboe 1.9.3、OkHttp 和协程等依赖。单独复制 AAR 时需自行补齐。
+在应用模块的 build.gradle.kts 中合并以下配置。示例使用 AGP 8.5.2、Kotlin 1.9.24 和 JDK 17。开启 AndroidX，compileSdk 至少为 34，minSdk 至少为 26。主 AAR 内置 LiveKit Android 2.32.0 和独立的 Protobuf Lite 运行库。Maven 自动解析 WebRTC 150.7871.10、Oboe 1.9.3、OkHttp 和协程等其余依赖。单独复制 AAR 时需自行补齐其余依赖。
 
 ~~~kotlin
 android {
@@ -33,11 +33,13 @@ android {
 }
 
 dependencies {
-    implementation("com.keke.catrtc:catrtc-android-sdk:1.9.4")
+    implementation("com.keke.catrtc:catrtc-android-sdk:1.9.5")
 }
 ~~~
 
-需要本地源时，从 [Android 发行页](https://github.com/qssisok/catrtc-android-sdk/releases/tag/v1.9.4) 下载 `catrtc-maven.zip`，按 SHA256SUMS 校验并解压至项目根目录的 catrtc-maven 文件夹。将第一个仓库的 URL 表达式替换为 `uri(rootDir.resolve("catrtc-maven"))`。第三方依赖仍从 Google Maven、Maven Central 和上述 JitPack 源获取。
+**从标准 Maven 接入升级**　只将原依赖版本改为 `1.9.5` 并重新编译。保留宿主和 IM 的 Protobuf 依赖。若试用过临时兼容包，先移除该包、对应本地仓库和临时排除规则。若宿主还单独依赖原版 LiveKit，请先检查依赖树，避免同一 APK 包含两份 LiveKit。
+
+需要本地源时，从 [Android 发行页](https://github.com/qssisok/catrtc-android-sdk/releases/tag/v1.9.5) 下载 `catrtc-maven.zip`，按 SHA256SUMS 校验并解压至项目根目录的 catrtc-maven 文件夹。将第一个仓库的 URL 表达式替换为 `uri(rootDir.resolve("catrtc-maven"))`。第三方依赖仍从 Google Maven、Maven Central 和上述 JitPack 源获取。
 
 ## 语聊房接入
 
@@ -149,6 +151,10 @@ class RoomAudio(
     fun leave(done: () -> Unit) = rtc.leaveChannel(done)
 }
 ~~~
+
+## 1.9.5 · 收发统计兼容性
+
+修复宿主需要完整 Protobuf 时，加入房间或切换引擎后 LiveKit 首次采集收发指标可能抛出 `VerifyError` 的问题。水晶球统计默认保留。业务麦位授权独立于版本升级，获批后由业务服务签发允许发布的新票，再更新业务票和媒体权限。
 
 ## 1.9.4 · 按业务票绑定房间
 

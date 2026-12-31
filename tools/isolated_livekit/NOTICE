@@ -1,0 +1,12 @@
+CatRTC Android embedded runtime
+
+LiveKit Android 2.32.0, Copyright LiveKit, Inc.
+https://github.com/livekit/client-sdk-android/tree/v2.32.0
+Modified for CatRTC. Protobuf references and consumer rules use com.catrtc.protobuf.
+LiveKit's manifest declarations are merged into CatRTC. Metrics stay enabled.
+See livekit.LICENSE (Apache License 2.0).
+
+Protocol Buffers Java Lite 3.25.9, Copyright 2008 Google Inc.
+https://github.com/protocolbuffers/protobuf/tree/v25.9
+The runtime classes were moved to com.catrtc.protobuf and the schema resources omitted.
+See protobuf.LICENSE.
