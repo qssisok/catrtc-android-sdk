@@ -319,6 +319,52 @@ static int compare_duplex(int level) {
              fabs(speaker.weak)<4 && speaker.weak>control.weak+2);
 }
 
+// Both output channels carry one changing-pitch talker. A 20 ms matcher
+// frequently sees several plausible pitch periods. Move the dominant path
+// from 70 to 75 or 120 ms. Measure the transition separately from steady state.
+static int test_harmonic_slip(int delay_ms) {
+    CatVoiceDsp *dsp = cat_voice_create(1, 2);
+    if (!dsp) return 1;
+    short render[N][2], mic[N][2], history[20 * N] = {0};
+    double previous_echo = 0, input[3] = {0}, output[3] = {0};
+    seed = 817313u;
+    for (int b=0; b<=700; ++b) {
+        double current_echo = 0;
+        for (int i=0; i<N; ++i) {
+            int n = b*N + i;
+            double t = 6.283185307179586 * n / RATE;
+            double pitch = 159*t + 17*sin(2.11*t) + 1.2*sin(5.2*t);
+            double amp = fmin(1., fmax(0., .65+.37*sin(3.8*t)+.26*sin(7.3*t)+.24*cos(2.7*t)));
+            double voice = .70*sin(pitch) + .48*sin(2*pitch+.3) + .31*sin(5*pitch+1) +
+                           .26*cos(9*pitch+2) + .12*cos(13*pitch) + .09*noise();
+            render[i][0] = render[i][1] = history[n%(20*N)] = (short)(4900*amp*voice);
+            int m = n + 20*N - (b<400 ? 70 : delay_ms)*48;
+            double echo = .34*history[m%(20*N)] + .10*history[(m-17*48)%(20*N)] -
+                          .045*history[(m-61*48)%(20*N)];
+            for (int c=0; c<2; ++c) {
+                double x = echo * (1-.15*c);
+                mic[i][c] = (short)(x + 65*noise());
+                current_echo += x*x;
+            }
+        }
+        cat_voice_process(dsp, &mic[0][0], &render[0][0]);
+        int aligned = b-1;
+        if (aligned>=150) {
+            int phase = aligned<400 ? 0 : aligned<450 ? 1 : 2;
+            input[phase] += previous_echo;
+            for (int i=0; i<N; ++i) for (int c=0; c<2; ++c)
+                output[phase] += (double)mic[i][c]*mic[i][c];
+        }
+        previous_echo = current_echo;
+    }
+    unsigned changes = cat_voice_path_changes(dsp);
+    cat_voice_destroy(dsp);
+    double db[3];
+    for (int i=0; i<3; ++i) db[i] = 10*log10(input[i]/fmax(1.,output[i]));
+    printf("Harmonic 70 to %d ms ERLE %.2f / %.2f / %.2f dB, changes %u\n", delay_ms,db[0],db[1],db[2],changes);
+    return !(db[0]>10 && db[1]>8 && db[2]>14 && changes==2);
+}
+
 int main(void) {
     int failed=test_echo(0);
     failed+=test_echo(1);
@@ -331,5 +377,7 @@ int main(void) {
     failed+=test_opposed_path(0,1);
     failed+=test_opposed_path(1,1);
     for (int level=1; level<=3; ++level) failed+=compare_duplex(level);
+    failed+=test_harmonic_slip(75);
+    failed+=test_harmonic_slip(120);
     return failed;
 }

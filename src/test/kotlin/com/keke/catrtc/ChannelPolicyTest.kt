@@ -43,6 +43,90 @@ class ChannelPolicyTest {
         assertFalse(remotes.getJSONObject(2).has("rx_channels"))
     }
 
+    @Test fun sustainedCaptureLossDoesNotLeaveTheReferencePermanentlyBehind() {
+        for (gap in listOf(4, 8, 10, 12, 30)) {
+            val q = RenderQueue { 0L }
+            val out = ShortArray(960)
+            repeat(gap) { i -> q.offer(ShortArray(960) { i.toShort() }) }
+            // AudioRecord resumes at the same cadence as AudioTrack. A plain FIFO
+            // never drains, leaving the reference older than the acoustic delay.
+            repeat(24) { i ->
+                val id = gap + i
+                q.offer(ShortArray(960) { id.toShort() })
+                assertTrue(q.take(out))
+                if (i >= 11) assertEquals("gap=$gap", id, out[0].toInt())
+            }
+            assertFalse(q.take(out))
+        }
+    }
+
+    @Test fun newPlaybackDoesNotRefreshExpiredReferenceBlocks() {
+        var now = 0L
+        val q = RenderQueue { now }
+        val out = ShortArray(960)
+        q.offer(ShortArray(960) { 7 })
+        now += 120_000_001L
+        q.offer(ShortArray(960) { 11 })
+        assertTrue(q.take(out))
+        assertEquals(11, out[0].toInt())
+        now += 1
+        q.offer(out)
+        now += 120_000_001L
+        assertFalse(q.take(out))
+    }
+
+    @Test fun captureGapAdvancesOnlyPastOlderReferencesAndKeepsTheLatestBurst() {
+        var now = 0L
+        val q = RenderQueue { now }
+        val out = ShortArray(960)
+        val start = 1_000_000_000L
+        q.offer(out)
+        assertTrue(q.take(out, start))
+        for (id in 1..11) {
+            now += 10_000_000L
+            q.offer(ShortArray(960) { id.toShort() })
+        }
+        q.offer(ShortArray(960) { 12 })
+        assertTrue(q.take(out, start + now))
+        assertEquals(11, out[0].toInt())
+        assertTrue(q.take(out, start + now + 10_000_000L))
+        assertEquals(12, out[0].toInt())
+        assertFalse(q.take(out))
+    }
+
+    @Test fun clockJumpAloneCannotSkipNewPlaybackOrCrossAMute() {
+        var now = 0L
+        val q = RenderQueue { now }
+        val out = ShortArray(960)
+        q.offer(out)
+        assertTrue(q.take(out, 1L))
+        for (id in 1..6) q.offer(ShortArray(960) { id.toShort() })
+        assertTrue(q.take(out, 100_000_001L))
+        assertEquals(1, out[0].toInt())
+        q.clear()
+        for (id in 7..11) {
+            now += 10_000_000L
+            q.offer(ShortArray(960) { id.toShort() })
+        }
+        assertTrue(q.take(out, 300_000_001L))
+        assertEquals(7, out[0].toInt())
+    }
+
+    @Test fun shortBurstsDrainInOrderAndPathResetForgetsEarlierBacklog() {
+        val q = RenderQueue { 0L }
+        val out = ShortArray(960)
+        repeat(11) { q.offer(out); q.offer(out); assertTrue(q.take(out)) }
+        q.clear()
+        repeat(4) { burst ->
+            repeat(12) { i -> q.offer(ShortArray(960) { (burst * 12 + i).toShort() }) }
+            repeat(12) { i ->
+                assertTrue(q.take(out))
+                assertEquals(burst * 12 + i, out[0].toInt())
+            }
+        }
+        assertFalse(q.take(out))
+    }
+
     @Test fun playoutReferencePreservesStereoWithoutReusingOldFrames() {
         val queue = RenderQueue()
         val pcm = ByteBuffer.allocate(1920).order(ByteOrder.LITTLE_ENDIAN)

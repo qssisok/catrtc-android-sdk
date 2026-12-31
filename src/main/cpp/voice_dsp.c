@@ -9,14 +9,16 @@
 #include <stdlib.h>
 #include <string.h>
 
-// Locate a dominant reflection at 6 kHz. Keep the 240 ms adaptive filter
-// focused on the active acoustic path without queuing any microphone audio.
+// Locate a dominant reflection over 80 ms at 4 kHz. Keep the 240 ms
+// adaptive filter on the acoustic path without queuing microphone audio.
 // This ring stores past playout only; changing its read tap adds no latency.
-enum { DECIM = 8, HOP = CAT_VOICE_FRAMES / DECIM, MATCH = 2 * HOP,
-       ROOM_BLOCKS = 46, ROOM_HISTORY = ROOM_BLOCKS * HOP, MAX_LAG = 42 * HOP };
+enum { DECIM = 12, HOP = CAT_VOICE_FRAMES / DECIM, MATCH = 8 * HOP,
+       ROOM_BLOCKS = 52, ROOM_HISTORY = ROOM_BLOCKS * HOP, MAX_LAG = 42 * HOP };
 struct RoomPath {
+    int16_t stitched[CAT_VOICE_SAMPLES];
     int16_t references[ROOM_BLOCKS][CAT_VOICE_SAMPLES];
     float far[2 * ROOM_HISTORY], near[MATCH];
+    // candidate, measured and aligned count 4 kHz samples, not callbacks.
     int cursor, cadence, candidate, confirmations, measured, aligned;
     unsigned changes;
 };
@@ -71,40 +73,115 @@ static void project_block(float *out, const int16_t *pcm) {
     if (side_power > 9.f * mid_power) memcpy(out, side, sizeof(side));
 }
 
+// A playout queue jump can be shorter than a callback. Search at 1 ms
+// intervals around the last reliable delay. Require a clear 20 ms match
+// and an active, poorly matched old tap. Never lock to a reflection when
+// a short gap or render underrun has removed the main arrival.
+static void track_callback_slip(struct RoomPath *p) {
+    if (p->measured < 0) return;
+    enum { SPAN = 2 * HOP, STEP = 4, RADIUS = 6 * HOP / STEP };
+    const float *near = p->near + MATCH - SPAN;
+    const float *far = p->far + ROOM_HISTORY + (p->cursor + 1) * HOP - SPAN;
+    float power = 0;
+    for (int i = 0; i < SPAN; ++i) power += near[i] * near[i];
+    if (power < 64.f * SPAN) return;
+    const float *old = far - p->measured;
+    float first = 0, last = 0;
+    for (int i=0; i<HOP; ++i) {
+        first += old[i]*old[i];
+        last += old[i+HOP]*old[i+HOP];
+    }
+    if (fminf(first, last) < 160.f * 160.f * HOP) return;
+    float best = 0, second = 0;
+    int step = 0;
+    for (int k = 0; k <= 2 * RADIUS; ++k) {
+        // Check the current tap first, then progressively wider offsets.
+        int shift = STEP * (k % 2 ? -(k + 1) / 2 : k / 2);
+        int lag = p->measured + shift;
+        if (lag < 0 || lag > MAX_LAG || p->aligned + shift < 0 ||
+            p->aligned + shift > MAX_LAG) continue;
+        const float *x = far - lag;
+        float energy = 0, dot = 0;
+        for (int i = 0; i < SPAN; ++i) {
+            energy += x[i] * x[i];
+            dot += x[i] * near[i];
+        }
+        float score = energy > 64.f * SPAN ? dot * dot / (power * energy) : 0;
+        if (!k && score > .30f) return;
+        if (score > best) {
+            second = best;
+            best = score;
+            step = shift;
+        } else if (score > second) second = score;
+    }
+    if (best > .84f && second < .87f * best) {
+        p->measured += step;
+        p->aligned += step;
+        ++p->changes;
+        p->confirmations = p->cadence = 0;
+    }
+}
+
+static void confirm_path(struct RoomPath *p, SpeexEchoState *aec, int lag) {
+    if (lag < 0) {
+        p->confirmations = 0;
+        return;
+    }
+    if (abs(lag - p->candidate) > HOP / 3) p->confirmations = 0;
+    p->candidate = lag;
+    // Three votes include two nonoverlapping windows. The first lock can
+    // use two votes because there is no previous alignment to displace.
+    if (++p->confirmations < (p->measured < 0 ? 2 : 3)) return;
+    p->confirmations = 0;
+    if (p->measured >= 0) {
+        int delta = lag - p->measured;
+        // Let the fast matcher follow slow capture/playback clock drift.
+        // Speex handles the fractional-block delay without a reset.
+        if (abs(delta) <= 2 && lag >= p->aligned && lag < p->aligned + 5 * HOP)
+            p->measured = lag;
+        if (abs(delta) <= 3) return;
+        if (p->aligned + delta >= 0 && p->aligned + delta <= MAX_LAG) {
+            p->aligned += delta;
+            p->measured = lag;
+            ++p->changes;
+            return;
+        }
+    }
+    // Preserve short-path timing or keep 10 ms ahead of longer arrivals.
+    // Reset only when the existing filter cannot be reused.
+    int shift = lag < 5 * HOP ? 0 : lag - HOP;
+    if (shift != p->aligned || p->measured >= 0) {
+        speex_echo_state_reset(aec);
+        ++p->changes;
+    }
+    p->aligned = shift;
+    p->measured = lag;
+}
+
 static const int16_t *path_reference(struct RoomPath *p, SpeexEchoState *aec,
                                      const int16_t *mic, const int16_t *render) {
     memcpy(p->references[p->cursor], render, CAT_VOICE_SAMPLES*sizeof(*render));
-    memmove(p->near, p->near + HOP, HOP * sizeof(*p->near));
-    project_block(p->near + HOP, mic);
+    memmove(p->near, p->near + HOP, (MATCH - HOP) * sizeof(*p->near));
+    project_block(p->near + MATCH - HOP, mic);
     float *far = p->far + p->cursor * HOP;
     project_block(far, render);
     memcpy(far + ROOM_HISTORY, far, HOP * sizeof(*far));
-    if (++p->cadence == 6) {
+    track_callback_slip(p);
+    if (++p->cadence == 4) {
         p->cadence = 0;
-        const int lag = find_path(p);
-        if (lag < 0) p->confirmations = 0;
-        else {
-            if (abs(lag - p->candidate) > HOP / 3) p->confirmations = 0;
-            p->candidate = lag;
-            if (++p->confirmations == 3) {
-                if (p->measured < 0 || abs(lag - p->measured) > 2 * HOP) {
-                    // Leave four blocks of headroom in front of the dominant arrival.
-                    int shift = lag / HOP - 4;
-                    if (shift < 0) shift = 0;
-                    if (shift != p->aligned || p->measured >= 0) {
-                        speex_echo_state_reset(aec);
-                        ++p->changes;
-                    }
-                    p->aligned = shift;
-                    p->measured = lag;
-                }
-                p->confirmations = 0;
-            }
-        }
+        confirm_path(p, aec, find_path(p));
     }
-    const int read = (p->cursor + ROOM_BLOCKS - p->aligned) % ROOM_BLOCKS;
+    const int read = (p->cursor + ROOM_BLOCKS - p->aligned / HOP) % ROOM_BLOCKS;
     p->cursor = (p->cursor + 1) % ROOM_BLOCKS;
-    return p->references[read];
+    // A sub-block reference straddles two stored stereo packets. Only
+    // copy it for fractional offsets. Never delay the microphone callback.
+    int count = (p->aligned % HOP) * (DECIM * 2);
+    if (!count) return p->references[read];
+    int before = (read + ROOM_BLOCKS - 1) % ROOM_BLOCKS;
+    int remain = CAT_VOICE_SAMPLES - count;
+    memcpy(p->stitched, p->references[before] + remain, count * sizeof(int16_t));
+    memcpy(p->stitched + count, p->references[read], remain * sizeof(int16_t));
+    return p->stitched;
 }
 
 struct DuplexGuard {

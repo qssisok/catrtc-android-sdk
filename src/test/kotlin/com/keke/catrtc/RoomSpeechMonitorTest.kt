@@ -71,6 +71,23 @@ class RoomSpeechMonitorTest {
     }
 
     @Test
+    fun repeatedUnmutePreservesHistoryButMuteAndAecChangeClearIt() {
+        repeat(40) { doubleTalk(it) }
+        monitor.start(useAec = true)
+        assertTrue(monitor.take().correctedFrames > 0)
+
+        repeat(40) { doubleTalk(it) }
+        monitor.start(useAec = false)
+        assertNull(monitor.take().level)
+        monitor.start(useAec = true)
+        repeat(40) { doubleTalk(it) }
+        monitor.stop()
+        monitor.start(useAec = true)
+        assertEquals(0, monitor.take().correctedFrames)
+        assertArrayEquals(FloatArray(480), post(), 0f)
+    }
+
+    @Test
     fun sustainedSuppressionRecoversNearSpeechAndRejectsBothPhasesOfTheRenderTone() {
         repeat(5) { assertArrayEquals(FloatArray(480), doubleTalk(it), 0f) }
         repeat(40) { doubleTalk(it + 5) }

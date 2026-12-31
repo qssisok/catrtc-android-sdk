@@ -60,6 +60,9 @@ internal class RoomSpeechMonitor(
     data class Reading(val level: Int?, val echo: Boolean?, val correctedFrames: Int)
 
     @Synchronized fun start(useAec: Boolean) {
+        // A repeated unmute on the same publication must not discard a trained
+        // echo path. Mute/detach call stop(), route changes call configure().
+        if (enabled && aec == useAec) return
         stop()
         enabled = true
         aec = useAec
@@ -127,7 +130,7 @@ internal class RoomSpeechMonitor(
         }
     }
 
-    @Synchronized private fun processPcm(buffer: ByteBuffer, channels: Int, filter: StereoEcho?) {
+    @Synchronized private fun processPcm(buffer: ByteBuffer, channels: Int, filter: StereoEcho?, captureNs: Long) {
         if (!enabled) {
             for (i in 0 until N * channels) buffer.putShort(i * 2, 0)
             return
@@ -151,7 +154,8 @@ internal class RoomSpeechMonitor(
                 if (stereo) buffer.putShort(i * stride + 2, right[i].toInt().toShort())
             }
         }
-        if (p.aec || p.ns) filter?.process(buffer, channels, p.aec, p.ns, musicNow, p.speaker && !suppressingFeedback)
+        if (p.aec || p.ns) filter?.process(buffer, channels, p.aec, p.ns, musicNow,
+            p.speaker && !suppressingFeedback, captureNs)
         if (p.agc) {
             for (i in left.indices) {
                 left[i] = buffer.getShort(i * stride).toFloat()
@@ -296,7 +300,7 @@ internal class RoomSpeechMonitor(
                 // AudioRecord's SamplesReadyCallback follows this callback and
                 // already includes music. Meter both original channels here.
                 raw.sink.onData(buffer, 16, sampleRate, channelCount, N, captureTimeNs)
-                processPcm(buffer, channelCount, filter)
+                processPcm(buffer, channelCount, filter, captureTimeNs)
                 if (!stereoInput || channelCount != 2) return captureTimeNs
                 for (i in 0 until N) {
                     planes.putFloat(i * 4, buffer.getShort(i * 4).toFloat())
